@@ -129,23 +129,21 @@ exit
 
 install the download python file
 
+mkdir /root/wheels
+scp -P 32128 torch-cu130-wheels.tar.gz root@223.109.239.36:/root/
 python -m pip install \
     "torch==2.11.0+cu130" \
     --no-index \
     --find-links=/root/wheels
 
-python3.12 -m pip download \
-    --pre \
-    "flash-attn-4[cu13]" \
-    --no-deps \
-    --only-binary=:all: \
-    -d ~/flash-attn4-wheels \
-    -i https://pypi.tuna.tsinghua.edu.cn/simple \
-    --timeout 120 \
-    --retries 10
+install flash-attention4
 
-python -m pip install --no-deps /root/flash_attn_4*.whl
+scp -P 32128 flash-attn4-wheels.tar.gz   root@223.109.239.36:/root/
+python -m pip install --no-index --find-links . --pre   'flash-attn-4[cu13]==4.0.0b40'   'torch==2.11.0+cu130'
 
+
+tar -xzvf torch-cu130-wheels.tar.gz -C /root/wheels/
+scp -P 32128 models.tar.gz  root@223.109.239.36:/root/
 
 git fetch origin
 git reset --hard origin/main
