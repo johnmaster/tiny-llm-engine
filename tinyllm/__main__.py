@@ -29,7 +29,7 @@ def main() -> None:
         "--attention-backend",
         choices=("sdpa", "flash_attention_2", "flash_attention_3", "flash_attention_4"),
         default="sdpa",
-        help="Hugging Face attention implementation (RTX 5090: try flash_attention_4)",
+        help="Dense attention implementation (RTX 5090: try flash_attention_4)",
     )
     args = parser.parse_args()
 
@@ -39,6 +39,8 @@ def main() -> None:
                                      attention_backend=args.attention_backend,
                                      max_num_seqs=args.max_num_seqs,
                                      max_model_len=args.max_model_len)
+        model_class = type(backend.model)
+        print(f"Model implementation: {model_class.__module__}.{model_class.__name__}")
         print(f"Attention backend: {backend.attention_backend}")
     else:
         backend = MockBackend()

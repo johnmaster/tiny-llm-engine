@@ -35,7 +35,7 @@ class HuggingFaceBackend:
                  paged_prefill_block_n: int = 64):
         try:
             import torch
-            from transformers import AutoModelForCausalLM, AutoTokenizer
+            from transformers import AutoConfig, AutoTokenizer
         except ImportError as exc:
             raise RuntimeError("GPU backend requires: pip install -e '.[gpu]'") from exc
 
@@ -58,23 +58,8 @@ class HuggingFaceBackend:
         if attention_backend.startswith("flash_attention") and not device.startswith("cuda"):
             raise ValueError(f"{attention_backend} requires a CUDA device")
         self.device = torch.device(device)
-        try:
-            self.model = AutoModelForCausalLM.from_pretrained(
-                model_name_or_path,
-                dtype=dtype_map[dtype],
-                attn_implementation=attention_backend,
-                low_cpu_mem_usage=True,
-            ).to(self.device)
-        except (ImportError, RuntimeError, ValueError) as exc:
-            if attention_backend == "sdpa":
-                raise
-            raise RuntimeError(
-                f"Could not initialize attention backend '{attention_backend}'. "
-                "Check that the installed Transformers release supports it and that its "
-                "FlashAttention kernel is installed and compatible with this PyTorch/CUDA/GPU. "
-                "For RTX 5090, use flash_attention_4 with a Transformers release that supports "
-                "it and flash-attn-4 built for CUDA 13."
-            ) from exc
+        config = AutoConfig.from_pretrained(model_name_or_path)
+        self.model = self._load_model(model_name_or_path, config, dtype_map[dtype], attention_backend)
         self.model.eval()
         if attention_backend.startswith("flash_attention") and self.model.dtype not in (torch.float16, torch.bfloat16):
             raise RuntimeError(
@@ -123,7 +108,7 @@ class HuggingFaceBackend:
         if self.model_adapter is not None and len(self._attention_modules) != len(candidate_modules):
             raise RuntimeError(
                 f"The {self.model_adapter.name} adapter found attention layers without "
-                "a configured Transformers attention backend"
+                "a configured attention backend"
             )
 
         mismatched = [(name, backend) for name, backend in self._attention_layers
@@ -173,6 +158,41 @@ class HuggingFaceBackend:
                 f"This Transformers {config.model_type} implementation is not supported "
                 "by the registered model adapter"
             )
+
+    def _load_model(self, model_name_or_path: str, config: Any, dtype: Any,
+                    attention_backend: str) -> Any:
+        # The native path uses the standard, unquantized Qwen3 checkpoint layout.
+        if (config.model_type == "qwen3"
+                and not getattr(config, "quantization_config", None)
+                and not getattr(config, "use_sliding_window", False)
+                and all(kind == "full_attention" for kind in (getattr(config, "layer_types", None) or ()))):
+            from .checkpoint import SafetensorsCheckpoint
+
+            checkpoint = SafetensorsCheckpoint.find(
+                model_name_or_path, getattr(config, "_commit_hash", None),
+            )
+            if checkpoint is not None:
+                from .qwen3 import load_qwen3
+
+                return load_qwen3(config, checkpoint, self.device, dtype, attention_backend)
+
+        from transformers import AutoModelForCausalLM
+
+        try:
+            return AutoModelForCausalLM.from_pretrained(
+                model_name_or_path, config=config, dtype=dtype,
+                attn_implementation=attention_backend, low_cpu_mem_usage=True,
+            ).to(self.device)
+        except (ImportError, RuntimeError, ValueError) as exc:
+            if attention_backend == "sdpa":
+                raise
+            raise RuntimeError(
+                f"Could not initialize attention backend '{attention_backend}'. "
+                "Check that the installed Transformers release supports it and that its "
+                "FlashAttention kernel is installed and compatible with this PyTorch/CUDA/GPU. "
+                "For RTX 5090, use flash_attention_4 with a Transformers release that supports "
+                "it and flash-attn-4 built for CUDA 13."
+            ) from exc
 
     def attention_summary(self) -> str | None:
         """Runtime diagnostic: summarize configured and actually called attention layers.

@@ -114,27 +114,30 @@ def _dlmanaged_deleter(managed_ptr: _DLManagedTensorPointer) -> None:
 _DLPACK_DELETER = _DLPackDeleter(_dlmanaged_deleter)
 
 
-def _capsule_destructor(capsule: ctypes.py_object) -> None:
+def _capsule_destructor(capsule_address: int) -> None:
     """Release a DLPack tensor if its capsule was never consumed by PyTorch."""
-    name = _PY_CAPSULE_GET_NAME(capsule)
+    name = _PY_CAPSULE_GET_NAME(capsule_address)
     if name != b"dltensor":
         return
-    managed_ptr = _PY_CAPSULE_GET_POINTER(capsule, b"dltensor")
+    managed_ptr = _PY_CAPSULE_GET_POINTER(capsule_address, b"dltensor")
     if managed_ptr:
         _dlmanaged_deleter(ctypes.cast(managed_ptr, _DLManagedTensorPointer))
 
 
-_CapsuleDestructor = ctypes.CFUNCTYPE(None, ctypes.py_object)
+# The capsule is already being deallocated. Converting its address to a
+# py_object in the callback would change its refcount and reenter the destructor.
+_CapsuleDestructor = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 _CAPSULE_DESTRUCTOR = _CapsuleDestructor(_capsule_destructor)
-_PY_CAPSULE_NEW = ctypes.pythonapi.PyCapsule_New
+# Use private ctypes bindings so other libraries cannot replace our signatures.
+_PY_CAPSULE_NEW = ctypes.pythonapi["PyCapsule_New"]
 _PY_CAPSULE_NEW.restype = ctypes.py_object
 _PY_CAPSULE_NEW.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
-_PY_CAPSULE_GET_NAME = ctypes.pythonapi.PyCapsule_GetName
+_PY_CAPSULE_GET_NAME = ctypes.pythonapi["PyCapsule_GetName"]
 _PY_CAPSULE_GET_NAME.restype = ctypes.c_char_p
-_PY_CAPSULE_GET_NAME.argtypes = [ctypes.py_object]
-_PY_CAPSULE_GET_POINTER = ctypes.pythonapi.PyCapsule_GetPointer
+_PY_CAPSULE_GET_NAME.argtypes = [ctypes.c_void_p]
+_PY_CAPSULE_GET_POINTER = ctypes.pythonapi["PyCapsule_GetPointer"]
 _PY_CAPSULE_GET_POINTER.restype = ctypes.c_void_p
-_PY_CAPSULE_GET_POINTER.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_PY_CAPSULE_GET_POINTER.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 
 
 class _CudaDriver:

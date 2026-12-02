@@ -1,0 +1,204 @@
+"""CPU regression tests for the Qwen3 checkpoint and dense inference paths."""
+import json
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import SkipTest, TestCase
+from unittest.mock import patch
+
+try:
+    import torch
+    from safetensors.torch import save_file
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast, Qwen3Config
+    from transformers import Qwen3ForCausalLM as TransformersQwen3
+except ImportError as exc:
+    raise SkipTest(f"Qwen3 tests require Transformers with Qwen3 support: {exc}") from exc
+
+from tinyllm.model_executor.hf_transformers import HuggingFaceBackend
+from tinyllm.model_executor.checkpoint import SafetensorsCheckpoint
+from tinyllm.model_executor.qwen3 import Qwen3ForCausalLM, load_qwen3
+
+
+class Qwen3CheckpointTest(TestCase):
+    def setUp(self):
+        checkpoint = TemporaryDirectory()
+        self.addCleanup(checkpoint.cleanup)
+        self.path = Path(checkpoint.name)
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel({"[PAD]": 0, "[EOS]": 1, "[UNK]": 2},
+                                                 unk_token="[UNK]")),
+            pad_token="[PAD]", eos_token="[EOS]", unk_token="[UNK]",
+        )
+        tokenizer.save_pretrained(self.path)
+
+    def reference_model(self, *, tied=False, attention_bias=False):
+        config = Qwen3Config(
+            vocab_size=32, hidden_size=32, intermediate_size=48, head_dim=8,
+            num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+            max_position_embeddings=32, pad_token_id=0, eos_token_id=1,
+            tie_word_embeddings=tied, rope_theta=1000000.0, attention_bias=attention_bias,
+        )
+        config._attn_implementation = "sdpa"
+        return TransformersQwen3(config).eval()
+
+    def load_backend(self, dtype="float32"):
+        backend = HuggingFaceBackend(
+            str(self.path), device="cpu", dtype=dtype,
+            max_num_seqs=2, max_model_len=16, kv_block_size=4,
+        )
+        self.addCleanup(backend.release_kv_cache_storage)
+        self.assertIsInstance(backend.model, Qwen3ForCausalLM)
+        return backend
+
+    @torch.inference_mode()
+    def test_sharded_checkpoint_matches_transformers_for_prefill_and_cached_chunk(self):
+        reference = self.reference_model(attention_bias=True)
+        reference.save_pretrained(self.path, max_shard_size="4KB")
+        index = json.loads((self.path / "model.safetensors.index.json").read_text())
+        weight_map = index["weight_map"]
+        qkv_shards = {
+            weight_map[f"model.layers.0.self_attn.{name}_proj.weight"]
+            for name in ("q", "k", "v")
+        }
+        self.assertGreater(len(qkv_shards), 1)
+        backend = self.load_backend()
+        engine_model = backend.model
+        self.assertEqual(len(backend._attention_modules), 2)
+        source_layer = reference.model.layers[0]
+        packed_layer = engine_model.model.layers[0]
+        for tensor in ("weight", "bias"):
+            expected = torch.cat([
+                getattr(projection, tensor) for projection in (
+                    source_layer.self_attn.q_proj,
+                    source_layer.self_attn.k_proj,
+                    source_layer.self_attn.v_proj,
+                )
+            ])
+            torch.testing.assert_close(getattr(packed_layer.self_attn.qkv_proj, tensor), expected,
+                                       rtol=0, atol=0)
+        torch.testing.assert_close(
+            packed_layer.mlp.gate_up_proj.weight,
+            torch.cat((source_layer.mlp.gate_proj.weight, source_layer.mlp.up_proj.weight)),
+            rtol=0, atol=0,
+        )
+
+        ids = torch.tensor([[2, 3, 4, 5], [6, 7, 8, 0]])
+        mask = (ids != 0).long()
+        positions = (mask.cumsum(dim=1) - 1).clamp_min(0)
+        inputs = dict(input_ids=ids, attention_mask=mask, position_ids=positions, use_cache=True)
+        expected = reference(**inputs)
+        actual = engine_model(**inputs)
+        torch.testing.assert_close(actual.logits[mask.bool()], expected.logits[mask.bool()])
+
+        next_inputs = dict(
+            input_ids=torch.tensor([[9, 10], [11, 12]]),
+            attention_mask=torch.cat((mask, torch.ones_like(mask[:, :2])), dim=1),
+            position_ids=torch.tensor([[4, 5], [3, 4]]),
+            use_cache=True,
+        )
+        actual_next = engine_model(**next_inputs, past_key_values=actual.past_key_values)
+        expected_next = reference(**next_inputs, past_key_values=expected.past_key_values)
+        torch.testing.assert_close(actual_next.logits, expected_next.logits)
+
+        engine_model.config._attn_implementation = "eager"
+        try:
+            eager = engine_model(**inputs)
+            torch.testing.assert_close(eager.logits[mask.bool()], expected.logits[mask.bool()])
+        finally:
+            engine_model.config._attn_implementation = "sdpa"
+
+        prefill = backend.prefill([[2, 3, 4, 5], [6, 7, 8]])
+        try:
+            self.assertEqual([token for token, _ in prefill],
+                             expected.logits[[0, 1], [3, 2]].argmax(dim=-1).tolist())
+        finally:
+            for _, state in prefill:
+                backend.release_state(state)
+
+    @torch.inference_mode()
+    def test_single_file_checkpoint_restores_tied_embeddings_and_auto_dtype(self):
+        reference = self.reference_model(tied=True).to(torch.bfloat16)
+        reference.save_pretrained(self.path)
+        self.assertTrue((self.path / "model.safetensors").is_file())
+        model = self.load_backend(dtype="auto").model
+        self.assertEqual(model.dtype, torch.bfloat16)
+        self.assertIs(model.lm_head.weight, model.model.embed_tokens.weight)
+        torch.testing.assert_close(model.lm_head.weight, reference.lm_head.weight)
+
+    def test_missing_weight_fails_at_load_time(self):
+        reference = self.reference_model()
+        reference.config.save_pretrained(self.path)
+        tensors = reference.state_dict()
+        del tensors["model.layers.0.self_attn.q_proj.weight"]
+        save_file(tensors, self.path / "model.safetensors")
+        with self.assertRaisesRegex(ValueError, "Missing Qwen3 checkpoint weights"):
+            self.load_backend()
+
+    @torch.inference_mode()
+    def test_flash_attention_4_uses_cute_without_transformers_registration(self):
+        reference = self.reference_model()
+        reference.save_pretrained(self.path)
+        checkpoint = SafetensorsCheckpoint.find(str(self.path), None)
+        calls = []
+
+        def dense(q, k, v, *, softmax_scale, causal):
+            self.assertTrue(causal)
+            groups = q.size(2) // k.size(2)
+            query_positions = torch.arange(k.size(1) - q.size(1), k.size(1))
+            allowed = torch.arange(k.size(1)) <= query_positions[:, None]
+            result = torch.nn.functional.scaled_dot_product_attention(
+                q.transpose(1, 2), k.repeat_interleave(groups, dim=2).transpose(1, 2),
+                v.repeat_interleave(groups, dim=2).transpose(1, 2),
+                attn_mask=allowed, scale=softmax_scale,
+            )
+            return result.transpose(1, 2), None
+
+        def flash_dense(q, k, v, **kwargs):
+            calls.append("dense")
+            return dense(q, k, v, **kwargs)
+
+        def flash_varlen(q, k, v, *, cu_seqlens_q, cu_seqlens_k,
+                         max_seqlen_q, max_seqlen_k, **kwargs):
+            calls.append("varlen")
+            self.assertEqual(cu_seqlens_q.dtype, torch.int32)
+            self.assertEqual(cu_seqlens_k.dtype, torch.int32)
+            outputs = []
+            for qs, qe, ks, ke in zip(cu_seqlens_q[:-1], cu_seqlens_q[1:],
+                                      cu_seqlens_k[:-1], cu_seqlens_k[1:]):
+                self.assertLessEqual(qe - qs, max_seqlen_q)
+                self.assertLessEqual(ke - ks, max_seqlen_k)
+                output, _ = dense(q[None, qs:qe], k[None, ks:ke], v[None, ks:ke], **kwargs)
+                outputs.append(output.squeeze(0))
+            return torch.cat(outputs), None
+
+        cute = SimpleNamespace(flash_attn_func=flash_dense, flash_attn_varlen_func=flash_varlen)
+        config = Qwen3Config.from_pretrained(self.path)
+        with patch.dict(sys.modules, {"flash_attn.cute": cute}):
+            # The native path must work even when the HF registry only provides SDPA.
+            with patch("tinyllm.model_executor.qwen3.ALL_ATTENTION_FUNCTIONS", {"sdpa": None}):
+                model = load_qwen3(config, checkpoint, torch.device("cpu"), torch.float32,
+                                   "flash_attention_4").eval()
+                ids = torch.tensor([[2, 3, 4], [5, 6, 7]])
+                torch.testing.assert_close(model(input_ids=ids).logits, reference(input_ids=ids).logits)
+
+                mask = torch.tensor([[1, 1, 1], [1, 1, 0]])
+                positions = (mask.cumsum(dim=1) - 1).clamp_min(0)
+                inputs = dict(input_ids=ids, attention_mask=mask, position_ids=positions)
+                actual = model(**inputs)
+                expected = reference(**inputs)
+                torch.testing.assert_close(actual.logits[mask.bool()], expected.logits[mask.bool()])
+
+                inputs = dict(
+                    input_ids=torch.tensor([[8, 9], [10, 0]]),
+                    attention_mask=torch.tensor([[1, 1, 1, 1, 1], [1, 1, 0, 1, 0]]),
+                    position_ids=torch.tensor([[3, 4], [2, 0]]),
+                )
+                actual_next = model(**inputs, past_key_values=actual.past_key_values)
+                expected_next = reference(**inputs, past_key_values=expected.past_key_values)
+                valid = inputs["attention_mask"][:, -2:].bool()
+                torch.testing.assert_close(actual_next.logits[valid], expected_next.logits[valid])
+
+        self.assertEqual(calls, ["dense"] * 2 + ["varlen"] * 4)
