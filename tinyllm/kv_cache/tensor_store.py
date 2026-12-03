@@ -113,7 +113,7 @@ class PagedKVTensorStore:
         page_table = torch.zeros((len(tables), max_pages), dtype=torch.int32,
                                  device=self.device)
         for row, table in enumerate(tables):
-            if table._released:
+            if table.released:
                 raise RuntimeError("cannot use a released KV block table")
             page_table[row, :len(table.block_ids)] = torch.tensor(
                 table.block_ids, dtype=torch.int32, device=self.device

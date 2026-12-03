@@ -7,6 +7,7 @@ import time
 from typing import Sequence
 
 from tinyllm.config import EngineConfig
+from tinyllm.core import RequestStatus
 from tinyllm.engine import Engine
 from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
@@ -41,7 +42,7 @@ def wait_requests(requests: Sequence[object], timeout: float) -> set[int]:
         time.sleep(0.002)
     for request in requests:
         page_ids.update(request.released_block_ids)
-        if request.status != "finished":
+        if request.status != RequestStatus.FINISHED:
             raise RuntimeError(
                 f"request {request.request_id} ended as {request.status}: {request.error}"
             )
@@ -93,38 +94,41 @@ def main() -> int:
     )
     engine = Engine(
         backend,
-        config=EngineConfig(max_num_seqs=args.max_num_seqs,
-                            max_model_len=args.max_model_len),
+        config=EngineConfig(
+            max_num_seqs=args.max_num_seqs,
+            max_model_len=args.max_model_len,
+            enable_prefix_caching=False,
+        ),
     )
     result_ok = False
     try:
         engine.start()
         wave1 = [engine.submit(prompt, args.max_tokens) for prompt in args.prompts[:2]]
         wait_until(
-            lambda: any(req.status == "running" and req.state is not None for req in wave1),
+            lambda: any(req.status == RequestStatus.RUNNING and req.state is not None for req in wave1),
             args.timeout,
             "the first wave to finish prefill and enter decode",
         )
         wave1_pages = used_block_ids(wave1)
-        print("Wave 1 admitted:", [(r.status, len(r.prompt_tokens)) for r in wave1])
+        print("Wave 1 admitted:", [(str(r.status), len(r.prompt_tokens)) for r in wave1])
 
         wave2 = [engine.submit(prompt, args.max_tokens) for prompt in args.prompts[2:]]
         wait_until(
             lambda: (
-                all(req.status == "running" and req.state is not None for req in wave1)
-                and all(req.status == "running" and req.state is not None for req in wave2)
+                all(req.status == RequestStatus.RUNNING and req.state is not None for req in wave1)
+                and all(req.status == RequestStatus.RUNNING and req.state is not None for req in wave2)
             ),
             args.timeout,
             "wave 2 to finish prefill while wave 1 is still decoding",
         )
-        overlap = any(req.status == "running" for req in wave1) and any(
-            req.status == "running" for req in wave2
+        overlap = any(req.status == RequestStatus.RUNNING for req in wave1) and any(
+            req.status == RequestStatus.RUNNING for req in wave2
         )
         if not overlap:
             raise RuntimeError("the two request waves did not overlap in the running batch")
         wave2_pages = used_block_ids(wave2)
         print("Wave 2 admitted during wave 1 decode:",
-              [(r.status, len(r.prompt_tokens)) for r in wave2])
+              [(str(r.status), len(r.prompt_tokens)) for r in wave2])
         all_wave_pages = wave1_pages | wave2_pages
         all_wave_pages |= wait_requests(wave1 + wave2, args.timeout)
 

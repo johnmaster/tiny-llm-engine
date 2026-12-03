@@ -26,6 +26,11 @@ class BlockTable:
     def num_blocks(self) -> int:
         return len(self.block_ids)
 
+    @property
+    def released(self) -> bool:
+        """Whether this table no longer owns its block references."""
+        return self._released
+
 
 class KVCacheManager(Protocol):
     def allocate(self, num_tokens: int) -> BlockTable: ...

@@ -5,8 +5,29 @@ from typing import Protocol, Sequence
 from ..kv_cache import PrefixMatch
 
 
+class RequestBatchError(ValueError):
+    """A known invalid batch row detected before any request state changes."""
+
+    def __init__(self, row: int, message: str):
+        super().__init__(message)
+        self.row = row
+
+
+class BackendFatalError(RuntimeError):
+    """Backend state cannot safely be used for further inference."""
+
+
+class BackendBatchOutOfMemory(RuntimeError):
+    """Execution ran out of memory and left input state safe to retry."""
+
+
 class ModelBackend(Protocol):
-    """Execute batched decode and chunked-prefill operations selected by scheduler."""
+    """Execute batched decode and chunked prefill.
+
+    RequestBatchError, KVBatchCapacityError, and BackendBatchOutOfMemory
+    must leave input state reusable.
+    BackendFatalError signals that further calls on this backend are unsafe.
+    """
     eos_token_id: int | None
 
     def encode(self, prompt: str) -> list[int]: ...

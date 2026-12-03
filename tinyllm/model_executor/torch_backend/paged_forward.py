@@ -10,7 +10,7 @@ from ...attention.triton_paged import paged_decode_attention, paged_prefill_atte
 
 if TYPE_CHECKING:
     from ...kv_cache import BlockTable, PagedKVTensorStore
-    from .backend import TorchCausalLMBackend, _SequenceState
+    from .backend import TorchCausalLMBackend
 
 
 # Receives the batch context, layer index, query, kernel output, and attention scale.
@@ -106,18 +106,16 @@ def _paged_attention_forward(
 def decode_step_paged(
     backend: TorchCausalLMBackend,
     tokens: Sequence[int],
-    states: Sequence[_SequenceState],
+    tables: list[BlockTable],
     old_lengths: list[int],
-) -> list[tuple[int, object, bool]]:
-    """Run adapter-backed decode over paged KV without dense KV gathering."""
+) -> list[int]:
+    """Run adapter-backed decode on the batch's reserved KV pages."""
     torch = backend.torch
-    for state in states:
-        backend.kv_cache.append(state.block_table, 1)
 
     ids = torch.tensor(tokens, dtype=torch.long, device=backend.device).unsqueeze(1)
     positions = torch.tensor(old_lengths, dtype=torch.long, device=backend.device).unsqueeze(1)
     backend._paged_context = {
-        "tables": [state.block_table for state in states],
+        "tables": tables,
         "old_lengths": old_lengths,
     }
     try:
@@ -135,8 +133,4 @@ def decode_step_paged(
     finally:
         backend._paged_context = None
 
-    next_tokens = output.logits[:, -1, :].argmax(dim=-1).tolist()
-    return [
-        (int(token), state, backend.eos_token_id is not None and int(token) == backend.eos_token_id)
-        for token, state in zip(next_tokens, states)
-    ]
+    return output.logits[:, -1, :].argmax(dim=-1).tolist()

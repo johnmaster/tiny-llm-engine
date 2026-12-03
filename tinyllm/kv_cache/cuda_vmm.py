@@ -15,6 +15,7 @@ from typing import Any
 
 
 _CUDA_SUCCESS = 0
+_CUDA_ERROR_OUT_OF_MEMORY = 2
 _CU_MEM_ALLOCATION_TYPE_PINNED = 1
 _CU_MEM_LOCATION_TYPE_DEVICE = 1
 _CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3
@@ -23,6 +24,10 @@ _DL_DEVICE_CUDA = 2
 _DL_DATA_TYPE_FLOAT = 2
 _DL_DATA_TYPE_BFLOAT = 4
 logger = logging.getLogger(__name__)
+
+
+class CudaVMMOutOfMemory(RuntimeError):
+    """Physical backing or a virtual address reservation ran out of memory."""
 
 
 class _CUmemLocation(ctypes.Structure):
@@ -188,6 +193,8 @@ class _CudaDriver:
         if hasattr(self.lib, "cuGetErrorName"):
             self.lib.cuGetErrorName(result, ctypes.byref(error_name))
         label = error_name.value.decode() if error_name.value else f"CUDA error {result}"
+        if result == _CUDA_ERROR_OUT_OF_MEMORY:
+            raise CudaVMMOutOfMemory(f"{operation} failed: {label}")
         raise RuntimeError(f"{operation} failed: {label}")
 
 

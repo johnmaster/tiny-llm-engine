@@ -1,10 +1,13 @@
 """Request data shared by the engine and scheduler."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import count
 from threading import Event
 from typing import Any
+
+from .request_status import RequestStatus
 
 _ids = count(1)
 
@@ -14,15 +17,24 @@ class Request:
     prompt: str
     max_tokens: int
     request_id: str = field(default_factory=lambda: f"req-{next(_ids)}")
-    prompt_tokens: list[int] = field(default_factory=list)
+    prompt_tokens: Sequence[int] = field(default_factory=list)
     output_tokens: list[int] = field(default_factory=list)
     prefix_cached_tokens: int = 0
-    prefix_match_checked: bool = False
     prefill_cursor: int = 0
     prefill_chunks: int = 0
     released_block_ids: list[int] = field(default_factory=list)
     prefix_match: Any = field(default=None, repr=False)
     state: Any = None
-    status: str = "waiting"
+    status: RequestStatus = RequestStatus.WAITING
     error: str | None = None
     ready: Event = field(default_factory=Event, repr=False)
+    _arrival_order: int = field(default=0, init=False, repr=False, compare=False)
+    _admission_bypasses: int = field(default=0, init=False, repr=False, compare=False)
+    _prefix_hashes: tuple[bytes, ...] = field(default=(), init=False, repr=False, compare=False)
+    _prefill_chunk_limit: int | None = field(default=None, init=False, repr=False)
+    _prefill_full_chunk_streak: int = field(default=0, init=False, repr=False)
+    _replay_tokens: tuple[int, ...] | None = field(default=None, init=False, repr=False)
+
+    @property
+    def _prefill_tokens(self) -> Sequence[int]:
+        return self._replay_tokens if self._replay_tokens is not None else self.prompt_tokens

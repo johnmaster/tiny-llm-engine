@@ -17,6 +17,8 @@ try:
 except ImportError as exc:
     raise SkipTest(f"Qwen3 tests require Transformers with Qwen3 support: {exc}") from exc
 
+from tinyllm.kv_cache import KVBatchCapacityError, PrefixMatch
+from tinyllm.model_executor.interfaces import BackendBatchOutOfMemory
 from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 from tinyllm.model_executor.safetensors_checkpoint import SafetensorsCheckpoint
 from tinyllm.model_executor.models.qwen3 import Qwen3ForCausalLM, load_qwen3
@@ -140,6 +142,63 @@ class Qwen3CheckpointTest(TestCase):
 
         [(_, state)] = backend.prefill_chunk([[2, 3]], [None], [None], [True])
         backend.release_state(state)
+
+    def test_decode_checks_all_rows_before_extending_any_table(self):
+        self.reference_model().save_pretrained(self.path)
+        backend = self.load_backend()
+        outputs = backend.prefill_chunk(
+            [[2, 3, 4, 5], [6, 7, 8, 9]], [None, None], [None, None], [True, True],
+        )
+        tokens, states = zip(*outputs)
+        store = backend.kv_cache
+        for state in states:
+            self.addCleanup(backend.release_state, state)
+        held = store.allocate((store.manager.free_blocks - 1) * store.block_size)
+        self.addCleanup(store.release, held)
+
+        for paged in (True, False):
+            with self.subTest(paged=paged), patch.object(backend, "_paged_decode_enabled", paged):
+                with patch.object(backend.model, "forward") as forward:
+                    with self.assertRaises(KVBatchCapacityError):
+                        backend.decode_step(tokens, states)
+                    forward.assert_not_called()
+                self.assertEqual([state.token_count for state in states], [4, 4])
+                self.assertEqual(store.manager.free_blocks, 1)
+
+    def test_paged_prefill_failure_preserves_prefix_and_existing_state(self):
+        self.reference_model().save_pretrained(self.path)
+        backend = self.load_backend()
+        outputs = backend.prefill_chunk(
+            [[2, 3, 4, 5], [6, 7, 8]], [None, None], [None, None], [False, False],
+        )
+        prefix_state, state = [item[1] for item in outputs]
+        self.addCleanup(backend.release_state, prefix_state)
+        self.addCleanup(backend.release_state, state)
+        store = backend.kv_cache
+        match = PrefixMatch(4, store.manager.fork(prefix_state.block_table))
+        self.addCleanup(store.release, match.block_table)
+        snapshot = store.manager.snapshot()
+        preserved = tuple(tensor.clone() for tensor in store.gather_layer(state.block_table, 0))
+        kernel = "tinyllm.model_executor.torch_backend.paged_forward.paged_prefill_attention"
+        for error, expected in (
+            (RuntimeError("forward failed"), RuntimeError),
+            (torch.OutOfMemoryError("forward failed"), BackendBatchOutOfMemory),
+        ):
+            with self.subTest(error=type(error)), patch(kernel, side_effect=error):
+                with self.assertRaisesRegex(expected, "forward failed"):
+                    backend.prefill_chunk(
+                        [[9], [10]], [None, state], [match, None], [True, True],
+                        prefill_backend="triton_paged",
+                    )
+                self.assertEqual(store.manager.snapshot(), snapshot)
+                self.assertEqual(match.block_table.token_count, 4)
+                self.assertFalse(match.block_table.released)
+                self.assertEqual(state.token_count, 3)
+                self.assertIsNone(backend._paged_context)
+                torch.testing.assert_close(store.gather_layer(state.block_table, 0), preserved)
+
+        outputs = backend.prefill_chunk([[9], [10]], [None, state], [match, None], [True, True])
+        self.assertEqual([result.token_count for _, result in outputs], [5, 4])
 
     @torch.inference_mode()
     def test_single_file_checkpoint_restores_tied_embeddings_and_auto_dtype(self):

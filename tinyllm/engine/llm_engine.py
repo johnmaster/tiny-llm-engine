@@ -2,7 +2,7 @@
 from __future__ import annotations
 from threading import Event, RLock, Thread, current_thread
 
-from ..core import Request
+from ..core import Request, RequestStatus
 from ..config import EngineConfig
 from ..model_executor.interfaces import ModelBackend
 from ..scheduler import Scheduler
@@ -99,9 +99,9 @@ class LLMEngine:
         if not self.wait(req, timeout):
             self.cancel(req)
             raise TimeoutError(f"request {req.request_id} timed out")
-        if req.status == "failed":
+        if req.status == RequestStatus.FAILED:
             raise RuntimeError(req.error)
-        if req.status == "cancelled":
+        if req.status == RequestStatus.CANCELLED:
             raise RuntimeError(req.error or f"request {req.request_id} was cancelled")
         return req
 

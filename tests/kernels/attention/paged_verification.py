@@ -368,7 +368,7 @@ def compare_paged_decode_batch(
     finally:
         backend._paged_context = None
         for table in block_tables:
-            if not table._released:
+            if not table.released:
                 backend.kv_cache.release(table)
 
 

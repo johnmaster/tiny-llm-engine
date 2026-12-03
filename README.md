@@ -1,6 +1,10 @@
 # tiny-llm-engine
 A lightweight LLM inference engine built from scratch.
 
+Prefix caching is enabled by default for backends with a paged KV cache. Use
+`--disable-prefix-caching` on the CLI or `EngineConfig(enable_prefix_caching=False)`
+in Python to turn it off.
+
 ## GPU validation and benchmarks
 
 Run these commands from the repository root. Replace `<model>` with a compatible

@@ -7,6 +7,7 @@ import sys
 import time
 
 from tinyllm.config import EngineConfig
+from tinyllm.core import RequestStatus
 from tinyllm.engine import Engine
 from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
@@ -31,6 +32,7 @@ def make_engine(backend: TorchCausalLMBackend, *, max_model_len: int,
             max_num_batched_tokens=token_budget,
             prefill_chunk_size=chunk_size,
             prefill_backend=prefill_backend,
+            enable_prefix_caching=False,
         ),
     )
 
@@ -161,9 +163,9 @@ def main() -> int:
                     raise TimeoutError("interleaved requests did not finish")
                 time.sleep(0.002)
 
-            if long_request.status != "finished":
+            if long_request.status != RequestStatus.FINISHED:
                 raise RuntimeError(f"long request failed: {long_request.error}")
-            if short_request.status != "finished":
+            if short_request.status != RequestStatus.FINISHED:
                 raise RuntimeError(f"short request failed: {short_request.error}")
 
             long_match = full_long.output_tokens == long_request.output_tokens

@@ -15,12 +15,21 @@ def main() -> None:
     parser.add_argument("--max-model-len", type=int, default=8192)
     parser.add_argument("--max-num-batched-tokens", type=int, default=512,
                         help="decode tokens plus prefill tokens allowed per scheduler iteration")
+    parser.add_argument("--admission-scan-limit", type=int, default=EngineConfig.admission_scan_limit,
+                        help="maximum waiting requests to consider when the queue head cannot fit")
+    parser.add_argument("--kv-admission-watermark-blocks", type=int,
+                        default=EngineConfig.kv_admission_watermark_blocks,
+                        help="KV blocks to leave free for decode when adding concurrent requests")
     parser.add_argument("--prefill-chunk-size", type=int, default=128,
                         help="maximum prompt tokens processed per sequence per iteration")
     parser.add_argument("--prefill-backend", choices=("hf", "triton_paged"), default="hf",
                         help="use HF/FA4 dense prefill or direct Triton block-table prefill")
-    parser.add_argument("--enable-prefix-caching", action="store_true",
-                        help="reuse exact full KV blocks from earlier prompts")
+    prefix_caching = parser.add_mutually_exclusive_group()
+    prefix_caching.add_argument("--enable-prefix-caching", action="store_true",
+                                help="reuse exact full KV blocks from earlier prompts (default)")
+    prefix_caching.add_argument("--disable-prefix-caching", dest="enable_prefix_caching",
+                                action="store_false", help="disable KV prefix reuse")
+    parser.set_defaults(enable_prefix_caching=EngineConfig.enable_prefix_caching)
     parser.add_argument("--max-prefix-cache-blocks", type=int, default=256)
     parser.add_argument("--model", help="Hugging Face model name or local model path; enables CUDA inference")
     parser.add_argument("--device", default="cuda", help="device for --model (default: cuda)")
@@ -50,6 +59,8 @@ def main() -> None:
     engine = Engine(backend, config=EngineConfig(max_num_seqs=args.max_num_seqs,
                                                   max_model_len=args.max_model_len,
                                                   max_num_batched_tokens=args.max_num_batched_tokens,
+                                                  admission_scan_limit=args.admission_scan_limit,
+                                                  kv_admission_watermark_blocks=args.kv_admission_watermark_blocks,
                                                   prefill_chunk_size=args.prefill_chunk_size,
                                                   prefill_backend=args.prefill_backend,
                                                   enable_prefix_caching=args.enable_prefix_caching,

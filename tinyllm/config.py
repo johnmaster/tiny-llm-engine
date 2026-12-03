@@ -9,8 +9,10 @@ class EngineConfig:
     max_num_batched_tokens: int = 512
     prefill_chunk_size: int = 128
     prefill_backend: str = "hf"
-    enable_prefix_caching: bool = False
+    enable_prefix_caching: bool = True
     max_prefix_cache_blocks: int = 256
+    admission_scan_limit: int = 16
+    kv_admission_watermark_blocks: int = 1
 
     def __post_init__(self) -> None:
         if self.max_num_seqs < 1:
@@ -27,3 +29,7 @@ class EngineConfig:
             raise ValueError("prefill_backend must be 'hf' or 'triton_paged'")
         if self.max_prefix_cache_blocks < 1:
             raise ValueError("max_prefix_cache_blocks must be at least 1")
+        if self.admission_scan_limit < 1:
+            raise ValueError("admission_scan_limit must be at least 1")
+        if self.kv_admission_watermark_blocks < 0:
+            raise ValueError("kv_admission_watermark_blocks cannot be negative")

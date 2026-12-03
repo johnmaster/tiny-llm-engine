@@ -7,12 +7,22 @@ must be copied before writing (copy-on-write).
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from threading import RLock
 from .interfaces import BlockId, BlockTable, CopyBlock
 
 
 class KVCacheOutOfBlocks(RuntimeError):
     """Raised when the configured physical block pool is exhausted."""
+
+
+class KVBatchCapacityError(KVCacheOutOfBlocks):
+    """A batch could not reserve its pages and left its input tables intact."""
+
+    def __init__(self, message: str, *, required_blocks: int | None = None):
+        super().__init__(message)
+        self.required_blocks = required_blocks
 
 
 class PagedKVCacheManager:
@@ -97,6 +107,80 @@ class PagedKVCacheManager:
             table.block_ids.extend(reserved)
             table.token_count = new_count
             return table
+
+    @contextmanager
+    def reserve_batch(
+        self, rows: Iterable[tuple[BlockTable | None, int]],
+    ) -> Iterator[list[BlockTable]]:
+        """Stage append-only writes, committing the input tables on success.
+
+        The caller owns the input tables exclusively for the operation. Staged
+        tables borrow their existing pages and may write only the new suffix.
+        """
+        rows = tuple(rows)
+        with self._lock:
+            originals: set[int] = set()
+            working: list[BlockTable] = []
+            page_counts: list[int] = []
+            shared_tails: list[tuple[BlockId, int] | None] = []
+            for table, count in rows:
+                if count <= 0:
+                    raise ValueError("batch rows must append at least one token")
+                blocks: list[BlockId] = []
+                old_count = 0
+                if table is not None:
+                    self._validate_table(table)
+                    if id(table) in originals:
+                        raise ValueError("a block table cannot appear twice in a KV batch")
+                    originals.add(id(table))
+                    blocks = list(table.block_ids)
+                    old_count = table.token_count
+                tail_tokens = old_count % self.block_size
+                shared_tail = None
+                if tail_tokens and self._ref_counts[blocks[-1]] > 1:
+                    shared_tail = (blocks[-1], tail_tokens)
+                shared_tails.append(shared_tail)
+                new_count = old_count + count
+                page_counts.append(self._blocks_for(new_count) - len(blocks))
+                working.append(BlockTable(blocks, new_count, self._owner))
+            required_blocks = sum(page_counts) + sum(tail is not None for tail in shared_tails)
+            try:
+                reserved = self._take_blocks(required_blocks)
+            except KVCacheOutOfBlocks as exc:
+                raise KVBatchCapacityError(str(exc), required_blocks=required_blocks) from exc
+
+        try:
+            available = iter(reserved)
+            for table, extra, tail in zip(working, page_counts, shared_tails):
+                if tail is not None:
+                    source, valid_tokens = tail
+                    if self._copy_block is None:
+                        raise RuntimeError("copy-on-write needs a copy_block callback")
+                    destination = next(available)
+                    self._copy_block(source, destination, valid_tokens)
+                    table.block_ids[-1] = destination
+                table.block_ids.extend(next(available) for _ in range(extra))
+            yield working
+        except BaseException:
+            with self._lock:
+                self._return_unpublished(reserved)
+                for table in working:
+                    table._released = True
+            raise
+        else:
+            with self._lock:
+                for (original, _), table, tail in zip(rows, working, shared_tails):
+                    if original is None:
+                        continue
+                    original.block_ids[:] = table.block_ids
+                    original.token_count = table.token_count
+                    table._released = True
+                    if tail is not None:
+                        self.release_block(tail[0])
+
+    def validate_table(self, table: BlockTable) -> None:
+        with self._lock:
+            self._validate_table(table)
 
     def fork(self, table: BlockTable) -> BlockTable:
         """Create another sequence table sharing all existing physical blocks."""
@@ -226,7 +310,7 @@ class PagedKVCacheManager:
     def _validate_table(self, table: BlockTable) -> None:
         if not isinstance(table, BlockTable) or table._owner is not self._owner:
             raise ValueError("block table does not belong to this KV cache manager")
-        if table._released:
+        if table.released:
             raise ValueError("block table has already been released")
         expected = self._blocks_for(table.token_count)
         if len(table.block_ids) != expected:

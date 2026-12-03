@@ -6,6 +6,14 @@ from unittest.mock import Mock, patch
 from tinyllm.kv_cache import cuda_vmm as vmm
 
 
+class CudaDriverErrorTest(TestCase):
+    def test_allocation_failure_has_a_distinct_oom_error(self):
+        driver = vmm._CudaDriver.__new__(vmm._CudaDriver)
+        driver.lib = object()
+        with self.assertRaisesRegex(vmm.CudaVMMOutOfMemory, "cuMemCreate failed"):
+            driver._check(vmm._CUDA_ERROR_OUT_OF_MEMORY, "cuMemCreate")
+
+
 class DLPackCapsuleTest(TestCase):
     def make_capsule(self, name):
         managed = vmm._DLManagedTensor()

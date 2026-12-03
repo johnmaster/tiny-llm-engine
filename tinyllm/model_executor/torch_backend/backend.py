@@ -5,11 +5,16 @@ supported architectures to paged attention through registered adapters.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from numbers import Integral
 from typing import Any, Sequence
 
-from ...kv_cache import BlockTable, KVCacheOutOfBlocks, PagedKVTensorStore, PrefixMatch
+from ...kv_cache import BlockTable, PagedKVTensorStore, PrefixMatch
+from ...kv_cache.cuda_vmm import CudaVMMOutOfMemory
 from ..adapters import resolve_model_adapter
+from ..interfaces import BackendBatchOutOfMemory, BackendFatalError, RequestBatchError
 from . import paged_forward
 
 
@@ -106,6 +111,8 @@ class TorchCausalLMBackend:
             )
         self.attention_backend = attention_backend
         config = getattr(self.model.config, "text_config", None) or self.model.config
+        self._vocab_size = getattr(config, "vocab_size", None)
+        self._fatal_error: str | None = None
         self.model_adapter = resolve_model_adapter(config)
         self.paged_prefill_block_m = paged_prefill_block_m
         self.paged_prefill_block_n = paged_prefill_block_n
@@ -359,8 +366,6 @@ class TorchCausalLMBackend:
         batch_size = len(chunk_lengths)
         if not (len(states) == len(prefix_matches) == len(final_chunks) == batch_size):
             raise ValueError("prefill chunk metadata must match the batch size")
-        if any(length == 0 for length in chunk_lengths):
-            raise ValueError("prefill chunks must contain at least one token")
         if prefill_backend not in ("hf", "triton_paged"):
             raise ValueError("prefill_backend must be 'hf' or 'triton_paged'")
         if prefill_backend == "triton_paged" and not self._paged_decode_enabled:
@@ -368,39 +373,64 @@ class TorchCausalLMBackend:
                 "Triton paged prefill requires a registered model adapter for this architecture"
             )
 
-    def _check_prefill_capacity(
-        self,
-        tables: Sequence[BlockTable | None],
-        old_lengths: Sequence[int],
-        chunk_lengths: Sequence[int],
-    ) -> None:
-        # Fail before modifying any request table if the whole chunk batch
-        # cannot reserve its required pages. The scheduler can then evict
-        # cache-only references and retry this prefill from the full prompt.
-        required_blocks = 0
-        for table, old_length, chunk_length in zip(tables, old_lengths, chunk_lengths):
-            new_length = old_length + chunk_length
-            required = (new_length + self.kv_block_size - 1) // self.kv_block_size
-            required_blocks += required - (0 if table is None else len(table.block_ids))
-            if table is not None and old_length % self.kv_block_size:
-                last_block = table.block_ids[-1]
-                if self.kv_cache.manager.ref_count(last_block) > 1:
-                    required_blocks += 1
-        if required_blocks > self.kv_cache.manager.free_blocks:
-            raise KVCacheOutOfBlocks(
-                f"prefill chunk needs {required_blocks} KV blocks, "
-                f"only {self.kv_cache.manager.free_blocks} are free"
-            )
-
-    def _extend_prefill_table(
-        self, table: BlockTable | None, chunk_length: int, created_tables: list[BlockTable],
-    ) -> BlockTable:
-        if table is None:
-            table = self.kv_cache.allocate(chunk_length)
-            created_tables.append(table)
-        else:
-            self.kv_cache.append(table, chunk_length)
+    def _validate_row(
+        self, row: int, tokens: Sequence[int], state: object | None, match: PrefixMatch | None,
+    ) -> BlockTable | None:
+        if not len(tokens):
+            raise RequestBatchError(row, "prefill chunks must contain at least one token")
+        if any(not isinstance(token, Integral) or token < 0
+               or (self._vocab_size is not None and token >= self._vocab_size)
+               for token in tokens):
+            raise RequestBatchError(row, "token ID is outside the model vocabulary")
+        table = None
+        if state is not None:
+            if not isinstance(state, _SequenceState):
+                raise RequestBatchError(row, "invalid sequence state")
+            table = state.block_table
+        if match is not None:
+            if not isinstance(match, PrefixMatch):
+                raise RequestBatchError(row, "invalid prefix match")
+            if table is not None and match.block_table is not None:
+                raise RequestBatchError(row, "a prefill chunk cannot use both state and prefix match")
+            if match.matched_tokens != getattr(match.block_table, "token_count", 0):
+                raise RequestBatchError(row, "prefix match length does not match its KV table")
+            if table is None:
+                table = match.block_table
+        if table is not None:
+            try:
+                self.kv_cache.manager.validate_table(table)
+            except ValueError as exc:
+                raise RequestBatchError(row, str(exc)) from exc
         return table
+
+    @contextmanager
+    def _execution_scope(self) -> Iterator[None]:
+        if self._fatal_error is not None:
+            raise BackendFatalError(self._fatal_error)
+        try:
+            yield
+        except BackendFatalError as exc:
+            self._fatal_error = str(exc)
+            raise
+        except (self.torch.OutOfMemoryError, CudaVMMOutOfMemory) as exc:
+            # reserve_batch has already rolled back this attempt.
+            raise BackendBatchOutOfMemory(str(exc)) from exc
+        except RuntimeError as exc:
+            message = str(exc).lower()
+            if self.device.type == "cuda" and any(marker in message for marker in (
+                "device-side assert", "illegal memory access", "misaligned address",
+                "unspecified launch failure", "context is destroyed", "context has been destroyed",
+            )):
+                self._fatal_error = str(exc)
+                raise BackendFatalError(str(exc)) from exc
+            if self.device.type == "cuda" and any(marker in message for marker in (
+                "cuda out of memory", "cuda error: out of memory",
+                "triton error [cuda]: out of memory",
+            )):
+                raise BackendBatchOutOfMemory(str(exc)) from exc
+            raise
+        finally:
+            self._paged_context = None
 
     def prefill_chunk(
         self,
@@ -426,39 +456,19 @@ class TorchCausalLMBackend:
         )
         use_paged_prefill = prefill_backend == "triton_paged"
         torch = self.torch
-        old_lengths: list[int] = []
-        tables: list[BlockTable | None] = []
-        match_owned_tables: list[BlockTable] = []
-        created_tables: list[BlockTable] = []
-        for state, match in zip(states, prefix_matches):
-            if state is not None and match is not None and match.block_table is not None:
-                raise ValueError("a prefill chunk cannot use both state and prefix match")
-            if state is not None:
-                table = state.block_table
-                old_length = state.token_count
-            elif match is not None and match.block_table is not None:
-                table = match.block_table
-                old_length = match.matched_tokens
-                match_owned_tables.append(table)
-            else:
-                table = None
-                old_length = 0
-            tables.append(table)
-            old_lengths.append(old_length)
+        originals = [
+            self._validate_row(row, chunk, state, match)
+            for row, (chunk, state, match) in enumerate(zip(token_chunks, states, prefix_matches))
+        ]
+        old_lengths = [table.token_count if table is not None else 0 for table in originals]
 
-        try:
-            self._check_prefill_capacity(tables, old_lengths, chunk_lengths)
-
+        with self._execution_scope(), self.kv_cache.manager.reserve_batch(
+            zip(originals, chunk_lengths),
+        ) as tables:
             max_past = max(old_lengths, default=0)
             width = max(chunk_lengths)
             if use_paged_prefill:
-                for row, chunk_length in enumerate(chunk_lengths):
-                    tables[row] = self._extend_prefill_table(
-                        tables[row], chunk_length, created_tables,
-                    )
-                page_table, _ = self.kv_cache.device_page_table(
-                    [table for table in tables if table is not None]
-                )
+                page_table, _ = self.kv_cache.device_page_table(tables)
                 self._paged_context = {
                     "mode": "prefill",
                     "tables": tables,
@@ -478,7 +488,7 @@ class TorchCausalLMBackend:
             past_key_values = None
             if max_past and not use_paged_prefill:
                 past_key_values = self._gather_dense_cache(
-                    tables, old_lengths, max_past, pad_left=True,
+                    originals, old_lengths, max_past, pad_left=True,
                 )
 
             input_ids = torch.full(
@@ -505,67 +515,76 @@ class TorchCausalLMBackend:
                     dtype=torch.long, device=self.device,
                 )
 
-            try:
-                with torch.inference_mode():
-                    output = self.model(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        position_ids=position_ids,
-                        past_key_values=past_key_values,
-                        use_cache=not use_paged_prefill,
-                        return_dict=True,
-                    )
-            finally:
-                self._paged_context = None
+            with torch.inference_mode():
+                output = self.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    use_cache=not use_paged_prefill,
+                    return_dict=True,
+                )
+            if output.logits.shape[0] != batch_size:
+                raise BackendFatalError("model returned the wrong prefill batch size")
             logits = self._last_valid_logits(output.logits, chunk_lengths)
-            if logits_capture is not None:
-                logits_capture.extend(logits.detach().float().cpu().unbind(dim=0))
             next_tokens = logits.argmax(dim=-1).tolist()
-            full_cache = (
-                self._legacy_cache(output.past_key_values)
-                if not use_paged_prefill else None
-            )
-
-            results = []
-            for row, (chunk_length, old_length, token, final) in enumerate(
-                zip(chunk_lengths, old_lengths, next_tokens, final_chunks)
-            ):
-                table = tables[row]
-                if full_cache is not None:
-                    table = self._extend_prefill_table(table, chunk_length, created_tables)
+            if not use_paged_prefill:
+                full_cache = self._legacy_cache(output.past_key_values)
+                for row, (table, old_length, chunk_length) in enumerate(
+                    zip(tables, old_lengths, chunk_lengths)
+                ):
                     self._write_dense_cache_row(
                         table, full_cache, row=row, source_start=max_past,
                         target_start=old_length, length=chunk_length,
                     )
-                if table is None:
-                    raise RuntimeError("paged prefill did not allocate a KV block table")
-                results.append((int(token) if final else None, _SequenceState(table)))
-            return results
-        except Exception:
-            self._paged_context = None
-            released: set[int] = set()
-            for table in match_owned_tables + created_tables:
-                if not table._released and id(table) not in released:
-                    self.kv_cache.release(table)
-                    released.add(id(table))
-            raise
+            results = []
+            for token, final, original, table in zip(next_tokens, final_chunks, originals, tables):
+                state = _SequenceState(original if original is not None else table)
+                results.append((int(token) if final else None, state))
+            if logits_capture is not None:
+                logits_capture.extend(logits.detach().float().cpu().unbind(dim=0))
+        return results
 
     def decode_step(self, tokens: Sequence[int], states: Sequence[object]) -> list[tuple[int, object, bool]]:
+        if len(tokens) != len(states):
+            raise ValueError("decode state count must match the batch size")
         if not tokens:
             return []
+        originals: list[BlockTable] = []
+        for row, (token, state) in enumerate(zip(tokens, states)):
+            table = self._validate_row(row, (token,), state, None)
+            if table is None or table.token_count == 0:
+                raise RequestBatchError(row, "decode requires a nonempty sequence state")
+            originals.append(table)
+        lengths = [table.token_count for table in originals]
+        with self._execution_scope(), self.kv_cache.manager.reserve_batch(
+            [(table, 1) for table in originals]
+        ) as working:
+            if self._paged_decode_enabled:
+                next_tokens = paged_forward.decode_step_paged(self, tokens, working, lengths)
+            else:
+                next_tokens = self._decode_step_dense(tokens, originals, working, lengths)
+            if len(next_tokens) != len(states):
+                raise BackendFatalError("model returned the wrong decode batch size")
+            results = [
+                (token, state, self.eos_token_id is not None and token == self.eos_token_id)
+                for token, state in zip(next_tokens, states)
+            ]
+        return results
+
+    def _decode_step_dense(
+        self,
+        tokens: Sequence[int],
+        originals: Sequence[BlockTable],
+        working: Sequence[BlockTable],
+        lengths: list[int],
+    ) -> list[int]:
         torch = self.torch
-        seq_states = [state for state in states]
-        lengths = [state.token_count for state in seq_states]
-        if self._paged_decode_enabled:
-            return paged_forward.decode_step_paged(self, tokens, seq_states, lengths)
         width = max(lengths)
-        past_key_values = self._gather_dense_cache(
-            [state.block_table for state in seq_states], lengths, width, pad_left=False,
-        )
+        past_key_values = self._gather_dense_cache(originals, lengths, width, pad_left=False)
 
         ids = torch.tensor(tokens, dtype=torch.long, device=self.device).unsqueeze(1)
-        # Right-pad shorter KV histories. Mask padding positions and assign each
-        # new token its logical position, independent of the padded batch width.
+        # Right-pad shorter KV histories and assign each new token its logical position.
         mask = torch.zeros((len(tokens), width + 1), dtype=torch.long, device=self.device)
         for row, length in enumerate(lengths):
             mask[row, :length] = 1
@@ -576,15 +595,8 @@ class TorchCausalLMBackend:
                                 past_key_values=past_key_values, use_cache=True, return_dict=True)
         next_tokens = output.logits[:, -1, :].argmax(dim=-1).tolist()
         cache = self._legacy_cache(output.past_key_values)
-        results = []
-        for row, (token, state) in enumerate(zip(next_tokens, seq_states)):
-            old_length = state.token_count
-            self.kv_cache.append(state.block_table, 1)
+        for row, (old_length, table) in enumerate(zip(lengths, working)):
             self._write_dense_cache_row(
-                state.block_table, cache, row=row, source_start=width,
-                target_start=old_length, length=1,
+                table, cache, row=row, source_start=width, target_start=old_length, length=1,
             )
-            token = int(token)
-            results.append((token, state,
-                            self.eos_token_id is not None and token == self.eos_token_id))
-        return results
+        return next_tokens

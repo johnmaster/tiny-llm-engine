@@ -8,6 +8,7 @@ import sys
 import time
 
 from tinyllm.config import EngineConfig
+from tinyllm.core import RequestStatus
 from tinyllm.engine import Engine
 from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
@@ -49,6 +50,7 @@ def run_trial(backend: TorchCausalLMBackend, prompts: list[str], *, prefill_back
             max_num_batched_tokens=token_budget,
             prefill_chunk_size=chunk_size,
             prefill_backend=prefill_backend,
+            enable_prefix_caching=False,
         ),
     )
     torch = backend.torch
@@ -60,7 +62,7 @@ def run_trial(backend: TorchCausalLMBackend, prompts: list[str], *, prefill_back
             remaining = warmup_deadline - time.monotonic()
             if remaining <= 0 or not request.ready.wait(remaining):
                 raise TimeoutError("benchmark batch warmup did not finish")
-            if request.status != "finished":
+            if request.status != RequestStatus.FINISHED:
                 raise RuntimeError(
                     f"warmup request {request.request_id} failed: {request.error}"
                 )
@@ -96,7 +98,7 @@ def run_trial(backend: TorchCausalLMBackend, prompts: list[str], *, prefill_back
         torch.cuda.synchronize()
 
         for index, req in enumerate(requests):
-            if req.status != "finished":
+            if req.status != RequestStatus.FINISHED:
                 raise RuntimeError(f"request {req.request_id} failed: {req.error}")
             if len(token_times[index]) < len(req.output_tokens):
                 token_times[index].extend(
