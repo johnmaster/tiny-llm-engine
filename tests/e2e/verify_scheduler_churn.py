@@ -8,7 +8,7 @@ from typing import Sequence
 
 from tinyllm.config import EngineConfig
 from tinyllm.engine import Engine
-from tinyllm.model_executor.hf_transformers import HuggingFaceBackend
+from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
 
 DEFAULT_PROMPTS = [
@@ -83,7 +83,7 @@ def main() -> int:
     if args.max_tokens < 2 or args.reuse_max_tokens < 1:
         parser.error("token limits must be positive and --max-tokens must be at least 2")
 
-    backend = HuggingFaceBackend(
+    backend = TorchCausalLMBackend(
         args.model,
         dtype=args.dtype,
         device=args.device,

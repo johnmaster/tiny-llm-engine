@@ -4,7 +4,7 @@ from threading import Event, RLock, Thread, current_thread
 
 from ..core import Request
 from ..config import EngineConfig
-from ..model_executor.backend import ModelBackend
+from ..model_executor.interfaces import ModelBackend
 from ..scheduler import Scheduler
 
 

@@ -21,18 +21,18 @@ class ModelAdapter(ABC):
                     kwargs: dict[str, Any]) -> tuple[Any, Any, Any]:
         """Project and position-encode Q/K/V as ``[batch, heads, seq, dim]``."""
 
-    @abstractmethod
     def layer_index(self, module: Any) -> int:
         """Return the model layer index used to address the KV cache."""
+        return int(module.layer_idx)
 
-    @abstractmethod
     def attention_scale(self, module: Any) -> float:
         """Return the scale applied to QK scores."""
+        return float(module.scaling)
 
-    @abstractmethod
     def project_output(self, module: Any, attention_output: Any) -> Any:
         """Apply the model family's output projection."""
+        return module.o_proj(attention_output)
 
-    @abstractmethod
     def format_attention_output(self, module: Any, attention_output: Any) -> Any:
         """Return the value expected by the Transformers decoder layer."""
+        return attention_output, None

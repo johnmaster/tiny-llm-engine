@@ -34,11 +34,13 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.model:
-        from .model_executor.hf_transformers import HuggingFaceBackend
-        backend = HuggingFaceBackend(args.model, dtype=args.dtype, device=args.device,
-                                     attention_backend=args.attention_backend,
-                                     max_num_seqs=args.max_num_seqs,
-                                     max_model_len=args.max_model_len)
+        from .model_executor.torch_backend import TorchCausalLMBackend
+
+        backend = TorchCausalLMBackend(
+            args.model, dtype=args.dtype, device=args.device,
+            attention_backend=args.attention_backend,
+            max_num_seqs=args.max_num_seqs, max_model_len=args.max_model_len,
+        )
         model_class = type(backend.model)
         print(f"Model implementation: {model_class.__module__}.{model_class.__name__}")
         print(f"Attention backend: {backend.attention_backend}")

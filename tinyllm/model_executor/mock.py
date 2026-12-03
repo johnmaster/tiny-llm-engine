@@ -14,10 +14,6 @@ class MockBackend:
     def decode(self, tokens: Sequence[int]) -> str:
         return bytes(tokens).decode("utf-8", errors="replace")
 
-    def prefill(self, prompts: Sequence[Sequence[int]], *,
-                prefix_matches: Sequence[PrefixMatch] | None = None) -> list[tuple[int, object]]:
-        return [(ord("O"), 1) for _ in prompts]
-
     def prefill_chunk(self, token_chunks: Sequence[Sequence[int]],
                       states: Sequence[object | None],
                       prefix_matches: Sequence[PrefixMatch | None],

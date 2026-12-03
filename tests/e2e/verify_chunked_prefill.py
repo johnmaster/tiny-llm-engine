@@ -8,7 +8,7 @@ import time
 
 from tinyllm.config import EngineConfig
 from tinyllm.engine import Engine
-from tinyllm.model_executor.hf_transformers import HuggingFaceBackend
+from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
 
 def wait_until(predicate, timeout: float, description: str) -> None:
@@ -20,7 +20,7 @@ def wait_until(predicate, timeout: float, description: str) -> None:
     raise TimeoutError(f"timed out waiting for {description}")
 
 
-def make_engine(backend: HuggingFaceBackend, *, max_model_len: int,
+def make_engine(backend: TorchCausalLMBackend, *, max_model_len: int,
                 max_num_seqs: int, token_budget: int,
                 chunk_size: int, prefill_backend: str = "hf") -> Engine:
     return Engine(
@@ -63,7 +63,7 @@ def main() -> int:
     if args.trials < 1:
         parser.error("--trials must be at least 1")
 
-    backend = HuggingFaceBackend(
+    backend = TorchCausalLMBackend(
         args.model,
         dtype=args.dtype,
         device=args.device,

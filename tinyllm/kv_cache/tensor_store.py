@@ -7,10 +7,6 @@ from typing import Any
 from .cuda_vmm import CudaVirtualBuffer, probe_cuda_vmm
 from .block_manager import PagedKVCacheManager
 from .interfaces import BlockId, BlockTable
-from ..attention.triton_paged import (
-    paged_decode_attention,
-    paged_prefill_attention,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -174,52 +170,37 @@ class PagedKVTensorStore:
         value = self.torch.cat(value_parts, dim=0).permute(1, 0, 2).unsqueeze(0).contiguous()
         return key, value
 
-    def paged_attention(self, layer_idx: int, query: Any, page_table: Any,
-                        lengths: Any, scale: float, *,
-                        required_blocks: int = 0) -> Any:
-        """Run fused Triton attention directly over physical pages and block tables."""
+    def layer_pages(self, layer_idx: int, *, required_blocks: int) -> tuple[Any, Any]:
+        """Return key and value pages with storage committed through the requested block count."""
         self._validate_layer(layer_idx)
-        key_cache, value_cache = self._ensure_layer(layer_idx, required_blocks)
-        return paged_decode_attention(query, key_cache, value_cache,
-                                      page_table, lengths, scale)
-
-    def paged_prefill_attention(self, layer_idx: int, query: Any, page_table: Any,
-                                old_lengths: Any, query_lengths: Any,
-                                scale: float, *, block_m: int = 16,
-                                block_n: int = 64,
-                                required_blocks: int = 0) -> Any:
-        """Run tiled causal attention by following physical page IDs."""
-        self._validate_layer(layer_idx)
-        key_cache, value_cache = self._ensure_layer(layer_idx, required_blocks)
-        return paged_prefill_attention(
-            query, key_cache, value_cache, page_table, old_lengths, query_lengths,
-            scale, block_m=block_m, block_n=block_n,
-        )
+        return self._ensure_layer(layer_idx, required_blocks)
 
     def _ensure_layer(self, layer_idx: int, required_blocks: int = 0) -> tuple[Any, Any]:
         storage = self._storage[layer_idx]
         if storage is None:
-            shape = (self.manager.num_blocks, self.block_size, self.num_kv_heads,
-                     self.head_dim)
-            if self._use_cuda_vmm:
-                key_buffer = CudaVirtualBuffer(
-                    torch=self.torch, shape=shape, dtype=self.dtype, device=self.device
-                )
-                try:
-                    value_buffer = CudaVirtualBuffer(
-                        torch=self.torch, shape=shape, dtype=self.dtype,
-                        device=self.device,
+            # Paged forward can allocate storage inside inference mode; dense writes reuse it.
+            with self.torch.inference_mode(False):
+                shape = (self.manager.num_blocks, self.block_size, self.num_kv_heads,
+                         self.head_dim)
+                if self._use_cuda_vmm:
+                    key_buffer = CudaVirtualBuffer(
+                        torch=self.torch, shape=shape, dtype=self.dtype, device=self.device
                     )
-                    storage = (key_buffer.as_torch_tensor(), value_buffer.as_torch_tensor())
-                except Exception:
-                    key_buffer.close()
-                    raise
-                self._vmm_storage[layer_idx] = (key_buffer, value_buffer)
-            else:
-                storage = (
-                    self.torch.empty(shape, dtype=self.dtype, device=self.device),
-                    self.torch.empty(shape, dtype=self.dtype, device=self.device),
-                )
+                    try:
+                        value_buffer = CudaVirtualBuffer(
+                            torch=self.torch, shape=shape, dtype=self.dtype,
+                            device=self.device,
+                        )
+                        storage = (key_buffer.as_torch_tensor(), value_buffer.as_torch_tensor())
+                    except Exception:
+                        key_buffer.close()
+                        raise
+                    self._vmm_storage[layer_idx] = (key_buffer, value_buffer)
+                else:
+                    storage = (
+                        self.torch.empty(shape, dtype=self.dtype, device=self.device),
+                        self.torch.empty(shape, dtype=self.dtype, device=self.device),
+                    )
             self._storage[layer_idx] = storage
         if required_blocks:
             vmm_pair = self._vmm_storage[layer_idx]

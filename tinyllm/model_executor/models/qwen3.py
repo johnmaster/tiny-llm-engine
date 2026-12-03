@@ -10,9 +10,8 @@ from transformers import DynamicCache
 from transformers.activations import ACT2FN
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from ..attention.flash_attention4 import FlashAttention4Layout, flash_attention4, load_flash_attention4
-from .adapters.qwen3 import project_qwen3_qkv
-from .checkpoint import SafetensorsCheckpoint
+from ...attention.flash_attention4 import FlashAttention4Layout, flash_attention4, load_flash_attention4
+from ..safetensors_checkpoint import SafetensorsCheckpoint
 
 
 class RMSNorm(nn.Module):
@@ -53,6 +52,27 @@ def rotary_embedding(config: Any, device: torch.device) -> nn.Module:
         return Qwen3RotaryEmbedding(config).to(device)
 
 
+def prepare_qwen3_qkv(
+    module: Any,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Apply Qwen3 Q/K normalization and RoPE to the projected heads."""
+    hidden_shape = (*query.shape[:2], -1, module.head_dim)
+    query = module.q_norm(query.view(hidden_shape)).transpose(1, 2)
+    key = module.k_norm(key.view(hidden_shape)).transpose(1, 2)
+    value = value.view(hidden_shape).transpose(1, 2)
+    cos, sin = (embedding.unsqueeze(1) for embedding in position_embeddings)
+
+    def rotate(states: torch.Tensor) -> torch.Tensor:
+        first, second = states.chunk(2, dim=-1)
+        return states * cos + torch.cat((-second, first), dim=-1) * sin
+
+    return rotate(query), rotate(key), value
+
+
 class Qwen3Attention(nn.Module):
     def __init__(self, config: Any, layer_idx: int):
         super().__init__()
@@ -70,6 +90,12 @@ class Qwen3Attention(nn.Module):
         self.q_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
 
+    def project_qkv(
+        self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        query, key, value = self.qkv_proj(hidden_states).split(self.qkv_sizes, dim=-1)
+        return prepare_qwen3_qkv(self, query, key, value, position_embeddings)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -80,7 +106,7 @@ class Qwen3Attention(nn.Module):
         is_causal: bool,
         flash_attention4_layout: FlashAttention4Layout | None = None,
     ) -> tuple[torch.Tensor, None]:
-        query, key, value = project_qwen3_qkv(self, hidden_states, position_embeddings)
+        query, key, value = self.project_qkv(hidden_states, position_embeddings)
         if past_key_values is not None:
             key, value = past_key_values.update(key, value, self.layer_idx)
 

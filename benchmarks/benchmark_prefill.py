@@ -9,7 +9,7 @@ import time
 
 from tinyllm.config import EngineConfig
 from tinyllm.engine import Engine
-from tinyllm.model_executor.hf_transformers import HuggingFaceBackend
+from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
 
 def percentile(values: list[float], fraction: float) -> float:
@@ -38,7 +38,7 @@ def print_summary(name: str, trials: list[dict[str, object]]) -> None:
         print(f"  {label}: {value:.2f} {unit}")
 
 
-def run_trial(backend: HuggingFaceBackend, prompts: list[str], *, prefill_backend: str,
+def run_trial(backend: TorchCausalLMBackend, prompts: list[str], *, prefill_backend: str,
               max_tokens: int, max_model_len: int, token_budget: int,
               chunk_size: int, timeout: float) -> dict[str, object]:
     engine = Engine(
@@ -135,7 +135,7 @@ def run_trial(backend: HuggingFaceBackend, prompts: list[str], *, prefill_backen
         engine.shutdown()
 
 
-def benchmark_chunk_size(backend: HuggingFaceBackend, prompts: list[str], *,
+def benchmark_chunk_size(backend: TorchCausalLMBackend, prompts: list[str], *,
                         chunk_size: int, kernel_tiles: list[tuple[int, int]],
                         trials: int, max_tokens: int, max_model_len: int,
                         token_budget: int, timeout: float) -> bool:
@@ -267,7 +267,7 @@ def main() -> int:
     chunk_sizes = list(dict.fromkeys(chunk_sizes))
     kernel_tiles = list(dict.fromkeys(args.kernel_tiles))
 
-    backend = HuggingFaceBackend(
+    backend = TorchCausalLMBackend(
         args.model,
         dtype=args.dtype,
         device=args.device,

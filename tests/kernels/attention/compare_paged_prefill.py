@@ -4,7 +4,8 @@ from __future__ import annotations
 import argparse
 import sys
 
-from tinyllm.model_executor.hf_transformers import HuggingFaceBackend
+from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
+from tests.kernels.attention.paged_verification import compare_paged_prefill
 
 
 def prompt_at_length(seed: list[int], length: int) -> list[int]:
@@ -50,7 +51,7 @@ def main() -> int:
     if max(args.prompt_lengths) > args.max_model_len:
         parser.error("prompt length exceeds --max-model-len")
 
-    backend = HuggingFaceBackend(
+    backend = TorchCausalLMBackend(
         args.model,
         dtype=args.dtype,
         device=args.device,
@@ -83,7 +84,8 @@ def main() -> int:
                     for i in range(batch_size)])
         lengths = [args.prompt_lengths[index] for index in indices]
         prompts = [prompt_at_length(seed, length) for length in lengths]
-        result = backend.compare_paged_prefill(
+        result = compare_paged_prefill(
+            backend,
             prompts,
             chunk_size=args.chunk_size,
             kernel_atol=args.kernel_atol,

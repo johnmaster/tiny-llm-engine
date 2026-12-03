@@ -8,7 +8,7 @@ from typing import Any
 from ..config import EngineConfig
 from ..core import Request
 from ..kv_cache import ExactPrefixCache, KVCacheOutOfBlocks
-from ..model_executor.backend import ModelBackend
+from ..model_executor.interfaces import ModelBackend
 
 
 class Scheduler:

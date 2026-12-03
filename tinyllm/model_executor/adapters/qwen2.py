@@ -48,15 +48,3 @@ class Qwen2Adapter(ModelAdapter):
             raise RuntimeError("Qwen2 position_embeddings must contain (cos, sin)")
         query, key = apply_rotary_pos_emb(query, key, *position_embeddings)
         return query, key, value
-
-    def layer_index(self, module: Any) -> int:
-        return int(module.layer_idx)
-
-    def attention_scale(self, module: Any) -> float:
-        return float(module.scaling)
-
-    def project_output(self, module: Any, attention_output: Any) -> Any:
-        return module.o_proj(attention_output)
-
-    def format_attention_output(self, module: Any, attention_output: Any) -> Any:
-        return attention_output, None

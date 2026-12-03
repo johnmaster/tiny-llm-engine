@@ -17,9 +17,9 @@ try:
 except ImportError as exc:
     raise SkipTest(f"Qwen3 tests require Transformers with Qwen3 support: {exc}") from exc
 
-from tinyllm.model_executor.hf_transformers import HuggingFaceBackend
-from tinyllm.model_executor.checkpoint import SafetensorsCheckpoint
-from tinyllm.model_executor.qwen3 import Qwen3ForCausalLM, load_qwen3
+from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
+from tinyllm.model_executor.safetensors_checkpoint import SafetensorsCheckpoint
+from tinyllm.model_executor.models.qwen3 import Qwen3ForCausalLM, load_qwen3
 
 
 class Qwen3CheckpointTest(TestCase):
@@ -45,7 +45,7 @@ class Qwen3CheckpointTest(TestCase):
         return TransformersQwen3(config).eval()
 
     def load_backend(self, dtype="float32"):
-        backend = HuggingFaceBackend(
+        backend = TorchCausalLMBackend(
             str(self.path), device="cpu", dtype=dtype,
             max_num_seqs=2, max_model_len=16, kv_block_size=4,
         )
@@ -88,6 +88,17 @@ class Qwen3CheckpointTest(TestCase):
         ids = torch.tensor([[2, 3, 4, 5], [6, 7, 8, 0]])
         mask = (ids != 0).long()
         positions = (mask.cumsum(dim=1) - 1).clamp_min(0)
+        states = packed_layer.input_layernorm(engine_model.model.embed_tokens(ids))
+        rotary = engine_model.model.rotary_emb(states, positions)
+        projection_inputs = {"position_embeddings": rotary}
+        native_qkv = backend.model_adapter.project_qkv(
+            backend, packed_layer.self_attn, states, projection_inputs,
+        )
+        transformers_qkv = backend.model_adapter.project_qkv(
+            backend, source_layer.self_attn, states, projection_inputs,
+        )
+        torch.testing.assert_close(native_qkv, transformers_qkv)
+
         inputs = dict(input_ids=ids, attention_mask=mask, position_ids=positions, use_cache=True)
         expected = reference(**inputs)
         actual = engine_model(**inputs)
@@ -110,13 +121,25 @@ class Qwen3CheckpointTest(TestCase):
         finally:
             engine_model.config._attn_implementation = "sdpa"
 
-        prefill = backend.prefill([[2, 3, 4, 5], [6, 7, 8]])
+        prefill = backend.prefill_chunk(
+            [[2, 3, 4, 5], [6, 7, 8]], [None, None], [None, None], [True, True],
+        )
         try:
             self.assertEqual([token for token, _ in prefill],
                              expected.logits[[0, 1], [3, 2]].argmax(dim=-1).tolist())
         finally:
             for _, state in prefill:
                 backend.release_state(state)
+
+    def test_dense_prefill_reuses_pages_created_in_inference_mode(self):
+        self.reference_model().save_pretrained(self.path)
+        backend = self.load_backend()
+        with torch.inference_mode():
+            for layer_idx in range(backend.kv_cache.num_layers):
+                backend.kv_cache.layer_pages(layer_idx, required_blocks=1)
+
+        [(_, state)] = backend.prefill_chunk([[2, 3]], [None], [None], [True])
+        backend.release_state(state)
 
     @torch.inference_mode()
     def test_single_file_checkpoint_restores_tied_embeddings_and_auto_dtype(self):
@@ -178,7 +201,7 @@ class Qwen3CheckpointTest(TestCase):
         config = Qwen3Config.from_pretrained(self.path)
         with patch.dict(sys.modules, {"flash_attn.cute": cute}):
             # The native path must work even when the HF registry only provides SDPA.
-            with patch("tinyllm.model_executor.qwen3.ALL_ATTENTION_FUNCTIONS", {"sdpa": None}):
+            with patch("tinyllm.model_executor.models.qwen3.ALL_ATTENTION_FUNCTIONS", {"sdpa": None}):
                 model = load_qwen3(config, checkpoint, torch.device("cpu"), torch.float32,
                                    "flash_attention_4").eval()
                 ids = torch.tensor([[2, 3, 4], [5, 6, 7]])

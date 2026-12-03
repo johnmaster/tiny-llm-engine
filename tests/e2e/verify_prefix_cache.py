@@ -6,10 +6,10 @@ import sys
 
 from tinyllm.config import EngineConfig
 from tinyllm.engine import Engine
-from tinyllm.model_executor.hf_transformers import HuggingFaceBackend
+from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
 
-def run_pair(backend: HuggingFaceBackend, prompts: tuple[str, str], *,
+def run_pair(backend: TorchCausalLMBackend, prompts: tuple[str, str], *,
              enable_prefix_caching: bool, max_tokens: int,
              max_model_len: int, max_num_seqs: int,
              max_cached_blocks: int,
@@ -64,7 +64,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    backend = HuggingFaceBackend(
+    backend = TorchCausalLMBackend(
         args.model,
         dtype=args.dtype,
         device=args.device,
