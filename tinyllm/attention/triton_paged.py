@@ -78,7 +78,8 @@ if triton is not None:
             running_sum = running_sum * old_scale + tl.sum(weights, axis=0)
             running_max = new_max
 
-        output = running_out / running_sum
+        # Unused CUDA Graph rows have no KV tokens and produce a zero vector.
+        output = running_out / tl.where(seq_len > 0, running_sum, 1.0)
         tl.store(out_ptr + request * out_stride_b + query_head * out_stride_h + d,
                  output, d < head_dim)
 

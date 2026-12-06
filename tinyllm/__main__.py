@@ -33,6 +33,8 @@ def main() -> None:
     parser.add_argument("--max-prefix-cache-blocks", type=int, default=256)
     parser.add_argument("--model", help="Hugging Face model name or local model path; enables CUDA inference")
     parser.add_argument("--device", default="cuda", help="device for --model (default: cuda)")
+    parser.add_argument("--cuda-graph-decode", action="store_true",
+                        help="enable CUDA Graph replay for native Qwen3 paged decode")
     parser.add_argument("--dtype", choices=("auto", "float16", "bfloat16", "float32"), default="auto")
     parser.add_argument(
         "--attention-backend",
@@ -49,6 +51,7 @@ def main() -> None:
             args.model, dtype=args.dtype, device=args.device,
             attention_backend=args.attention_backend,
             max_num_seqs=args.max_num_seqs, max_model_len=args.max_model_len,
+            enable_cuda_graph_decode=args.cuda_graph_decode,
         )
         model_class = type(backend.model)
         print(f"Model implementation: {model_class.__module__}.{model_class.__name__}")

@@ -5,6 +5,7 @@ supported architectures to paged attention through registered adapters.
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,6 +17,9 @@ from ...kv_cache.cuda_vmm import CudaVMMOutOfMemory
 from ..adapters import resolve_model_adapter
 from ..interfaces import BackendBatchOutOfMemory, BackendFatalError, RequestBatchError
 from . import paged_forward
+from .decode_graph import PagedDecodeGraph
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -81,7 +85,8 @@ class TorchCausalLMBackend:
                  attention_backend: str = "sdpa", max_num_seqs: int = 8,
                  max_model_len: int = 8192, kv_block_size: int = 16,
                  paged_prefill_block_m: int = 16,
-                 paged_prefill_block_n: int = 64):
+                 paged_prefill_block_n: int = 64,
+                 enable_cuda_graph_decode: bool = False):
         try:
             import torch
             from transformers import AutoConfig, AutoTokenizer
@@ -121,7 +126,8 @@ class TorchCausalLMBackend:
         num_layers = len(self._attention_layers) or int(config.num_hidden_layers)
         num_kv_heads = int(getattr(config, "num_key_value_heads", config.num_attention_heads))
         head_dim = int(getattr(config, "head_dim", config.hidden_size // config.num_attention_heads))
-        max_blocks = max_num_seqs * ((max_model_len + kv_block_size - 1) // kv_block_size)
+        max_pages = (max_model_len + kv_block_size - 1) // kv_block_size
+        max_blocks = max_num_seqs * max_pages
         if self.device.type == "cuda":
             free_bytes, _ = torch.cuda.mem_get_info(self.device)
             bytes_per_block = (num_layers * 2 * num_kv_heads * head_dim * kv_block_size
@@ -159,6 +165,27 @@ class TorchCausalLMBackend:
                 f"This Transformers {config.model_type} implementation is not supported "
                 "by the registered model adapter"
             )
+        self._decode_graph = (
+            self._make_decode_graph(min(max_pages, max_blocks), max_num_seqs)
+            if enable_cuda_graph_decode else None
+        )
+
+    def _make_decode_graph(self, max_pages: int, max_batch_size: int) -> PagedDecodeGraph | None:
+        """Limit capture to the CUDA decode path with the native Qwen3 RoPE."""
+        if self.device.type == "cuda" and self._paged_decode_enabled:
+            from ...attention.triton_paged import triton
+            from ..models.qwen3 import Qwen3ForCausalLM, RotaryEmbedding
+
+            if (isinstance(self.model, Qwen3ForCausalLM)
+                    and isinstance(self.model.model.rotary_emb, RotaryEmbedding)
+                    and triton is not None
+                    and hasattr(self.torch.ops.tinyllm_cuda, "reshape_and_cache")):
+                return PagedDecodeGraph(self, max_pages, max_batch_size)
+        logger.warning(
+            "CUDA Graph decode requires native Qwen3 on CUDA with default RoPE, "
+            "Triton, and the prebuilt reshape_and_cache kernel; using eager decode"
+        )
+        return None
 
     def _configure_attention_layers(self, attention_backend: str) -> None:
         """Discover and validate attention layers and register diagnostic hooks."""
@@ -183,6 +210,8 @@ class TorchCausalLMBackend:
 
             def count_attention_call(_module: Any, _inputs: Any, _output: Any,
                                      layer_name: str = name) -> None:
+                if self._paged_context is not None and "graph_layer_pages" in self._paged_context:
+                    return
                 self._attention_calls[layer_name] += 1
                 if self._attention_output_capture is not None:
                     attention_output = _output[0] if isinstance(_output, tuple) else _output
@@ -249,6 +278,8 @@ class TorchCausalLMBackend:
         if self._paged_decode_enabled:
             paged_layers = sum(count > 0 for count in self._paged_attention_calls)
             decode_mode = f"Triton paged decode {paged_layers}/{len(self._paged_attention_calls)} layers"
+            if self._decode_graph is not None:
+                decode_mode += f", CUDA Graph replays: {self._decode_graph.replays}"
         else:
             decode_mode = "HF dense cache"
         prefill_mode = (f"Triton paged prefill {prefill_layers}/{total} layers"
@@ -272,6 +303,8 @@ class TorchCausalLMBackend:
 
     def release_kv_cache_storage(self) -> None:
         """Return KV backing memory when an owning Engine shuts down."""
+        if self._decode_graph is not None:
+            self._decode_graph.reset()
         self.kv_cache.close()
 
     def encode(self, prompt: str) -> list[int]:
@@ -564,7 +597,7 @@ class TorchCausalLMBackend:
             [(table, 1) for table in originals]
         ) as working:
             if self._paged_decode_enabled:
-                next_tokens = paged_forward.decode_step_paged(self, tokens, working, lengths)
+                next_tokens = self._decode_step_paged(tokens, working, lengths)
             else:
                 next_tokens = self._decode_step_dense(tokens, originals, working, lengths)
             if len(next_tokens) != len(states):
@@ -574,6 +607,20 @@ class TorchCausalLMBackend:
                 for token, state in zip(next_tokens, states)
             ]
         return results
+
+    def _decode_step_paged(
+        self, tokens: Sequence[int], tables: list[BlockTable], lengths: list[int],
+    ) -> list[int]:
+        """Replay the batch's CUDA Graph when attention observation is off."""
+        if self._decode_graph is not None and self._attention_output_capture is None:
+            result = self._decode_graph.run(tokens, tables, lengths)
+            if result is not None:
+                # Python hooks run during capture, but replay only launches GPU work.
+                for layer, (name, _) in enumerate(self._attention_layers):
+                    self._paged_attention_calls[layer] += 1
+                    self._attention_calls[name] += 1
+                return result
+        return paged_forward.decode_step_paged(self, tokens, tables, lengths)
 
     def _decode_step_dense(
         self,

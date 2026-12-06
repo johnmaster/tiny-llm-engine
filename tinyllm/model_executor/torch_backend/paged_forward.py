@@ -61,8 +61,13 @@ def _write_paged_kv(
     layer_idx: int, key: Any, value: Any,
 ) -> tuple[Any, Any]:
     store = backend.kv_cache
-    tables = context["tables"]
     slots = context.get("cache_slots")
+    if "graph_layer_pages" in context:
+        key_pages, value_pages = context["graph_layer_pages"][layer_idx]
+        backend.torch.ops.tinyllm_cuda.reshape_and_cache(key, value, key_pages, value_pages, slots)
+        return key_pages, value_pages
+
+    tables = context["tables"]
     if slots is not None and key.dtype == value.dtype == store.dtype:
         key_pages, value_pages = _layer_pages(store, layer_idx, tables)
         backend.torch.ops.tinyllm_cuda.reshape_and_cache(key, value, key_pages, value_pages, slots)
@@ -119,11 +124,22 @@ def _paged_attention_forward(
         )
         if observer is not None:
             observer(context, layer_idx, query, attention_output, scale)
-        backend._paged_attention_calls[layer_idx] += 1
+        if "graph_layer_pages" not in context:
+            backend._paged_attention_calls[layer_idx] += 1
         attention_output = attention_output.unsqueeze(1).contiguous()
     attention_output = attention_output.reshape(batch_size, query_length, -1).contiguous()
     projected = backend.model_adapter.project_output(module, attention_output)
     return backend.model_adapter.format_attention_output(module, projected)
+
+
+def decode_tokens(backend: TorchCausalLMBackend, ids: Any, positions: Any) -> Any:
+    """Run the model and select the next token on the GPU."""
+    with backend.torch.inference_mode():
+        output = backend.model(
+            input_ids=ids, attention_mask=None, position_ids=positions,
+            use_cache=False, return_dict=True,
+        )
+        return output.logits[:, -1, :].argmax(dim=-1)
 
 
 def decode_step_paged(
@@ -143,15 +159,8 @@ def decode_step_paged(
     }
     try:
         prepare_paged_batch(backend, backend._paged_context)
-        with torch.inference_mode():
-            output = backend.model(
-                input_ids=ids,
-                attention_mask=None,
-                position_ids=positions,
-                use_cache=False,
-                return_dict=True,
-            )
+        next_tokens = decode_tokens(backend, ids, positions)
     finally:
         backend._paged_context = None
 
-    return output.logits[:, -1, :].argmax(dim=-1).tolist()
+    return next_tokens.tolist()

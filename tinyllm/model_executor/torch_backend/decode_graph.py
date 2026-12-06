@@ -1,0 +1,146 @@
+"""Capture and replay native Qwen3 paged decode in batch-size buckets."""
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from .paged_forward import decode_tokens
+
+if TYPE_CHECKING:
+    from ...kv_cache import BlockTable
+    from .backend import TorchCausalLMBackend
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _CapturedBatch:
+    graph: Any
+    output: Any
+    token_data: Any
+    page_data: Any
+
+
+class PagedDecodeGraph:
+    """Keep graph inputs at stable addresses while batches and their pages change."""
+
+    def __init__(self, backend: TorchCausalLMBackend, max_pages: int, max_batch_size: int):
+        self.backend = backend
+        self.max_pages = max_pages
+        self.max_batch_size = max_batch_size
+        self._captures: dict[int, _CapturedBatch] = {}
+        self._disabled_sizes: set[int] = set()
+        self.replays = 0
+
+    def reset(self) -> None:
+        """Discard captures before releasing the KV storage they refer to."""
+        self._captures.clear()
+        self._disabled_sizes.clear()
+
+    def _pack_inputs(
+        self, batch_size: int, tokens: Sequence[int], tables: Sequence[BlockTable],
+        positions: Sequence[int],
+    ) -> tuple[list[list[int]], list[int]]:
+        """Pack writable slots and page tables, masking any unused rows."""
+        block_size = self.backend.kv_cache.block_size
+        padding = batch_size - len(tokens)
+        slots = [-1] * batch_size
+        # Lengths occupy the first batch_size entries, followed by the page table.
+        page_data = [0] * (batch_size * (self.max_pages + 1))
+        for row, (table, position) in enumerate(zip(tables, positions)):
+            page, offset = divmod(position, block_size)
+            slots[row] = table.block_ids[page] * block_size + offset
+            page_data[row] = table.token_count
+            start = batch_size + row * self.max_pages
+            page_data[start:start + len(table.block_ids)] = table.block_ids
+
+        token_data = [list(tokens) + [0] * padding, list(positions) + [0] * padding, slots]
+        return token_data, page_data
+
+    def _stage_inputs(
+        self, capture: _CapturedBatch, tokens: Sequence[int], tables: Sequence[BlockTable],
+        positions: Sequence[int],
+    ) -> None:
+        """Upload this step's metadata into the buffers captured by the graph."""
+        torch = self.backend.torch
+        token_data, page_data = self._pack_inputs(
+            capture.token_data.size(1), tokens, tables, positions,
+        )
+        capture.token_data.copy_(
+            torch.tensor(token_data, dtype=torch.int64, device="cpu", pin_memory=True),
+            non_blocking=True,
+        )
+        capture.page_data.copy_(
+            torch.tensor(page_data, dtype=torch.int32, device="cpu", pin_memory=True),
+            non_blocking=True,
+        )
+
+    def _layer_pages(self, tables: Sequence[BlockTable]) -> tuple[tuple[Any, Any], ...]:
+        """Commit backing memory for the step before launching any graph work."""
+        store = self.backend.kv_cache
+        required_blocks = max(max(table.block_ids) for table in tables) + 1
+        return tuple(store.layer_pages(layer, required_blocks=required_blocks)
+                     for layer in range(store.num_layers))
+
+    def _capture(self, batch_size: int, layers: tuple[tuple[Any, Any], ...]) -> _CapturedBatch:
+        """Warm up with all rows masked, then capture using the same graph inputs."""
+        backend = self.backend
+        torch = backend.torch
+        cuda = torch.cuda
+        token_data = torch.zeros((3, batch_size), dtype=torch.int64, device=backend.device)
+        ids, positions, slots = token_data.unsqueeze(-1).unbind(0)
+        slots.fill_(-1)
+        page_data = torch.zeros(
+            batch_size * (self.max_pages + 1), dtype=torch.int32, device=backend.device,
+        )
+        current_stream = cuda.current_stream(backend.device)
+        stream = cuda.Stream(device=backend.device)
+        stream.wait_stream(current_stream)
+        graph = cuda.CUDAGraph()
+        backend._paged_context = {
+            "cache_slots": slots,
+            "page_table": page_data[batch_size:].view(batch_size, self.max_pages),
+            "lengths": page_data[:batch_size],
+            "graph_layer_pages": layers,
+        }
+        try:
+            with cuda.stream(stream):
+                decode_tokens(backend, ids, positions)
+                with cuda.graph(graph, stream=stream):
+                    output = decode_tokens(backend, ids, positions)
+        finally:
+            backend._paged_context = None
+            current_stream.wait_stream(stream)
+        return _CapturedBatch(graph, output, token_data, page_data)
+
+    def run(
+        self, tokens: Sequence[int], tables: Sequence[BlockTable], positions: Sequence[int],
+    ) -> list[int] | None:
+        """Replay the smallest suitable bucket against the batch's reserved KV pages."""
+        batch_size = len(tokens)
+        if not 0 < batch_size <= self.max_batch_size:
+            return None
+        bucket = min(self.max_batch_size, 1 << (batch_size - 1).bit_length())
+        if bucket in self._disabled_sizes or any(
+            len(table.block_ids) > self.max_pages for table in tables
+        ):
+            return None
+
+        layers = self._layer_pages(tables)
+        capture = self._captures.get(bucket)
+        if capture is None:
+            try:
+                capture = self._capture(bucket, layers)
+            except self.backend.torch.OutOfMemoryError as exc:
+                self._disabled_sizes.add(bucket)
+                logger.warning("CUDA Graph batch size %d ran out of memory during capture: %s", bucket, exc)
+                return None
+            self._captures[bucket] = capture
+
+        self._stage_inputs(capture, tokens, tables, positions)
+        capture.graph.replay()
+        next_tokens = capture.output[:batch_size].tolist()
+        self.replays += 1
+        return next_tokens

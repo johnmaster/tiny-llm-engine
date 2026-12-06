@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest import SkipTest, TestCase
+from unittest import SkipTest, TestCase, skipUnless
 from unittest.mock import patch
 
 try:
@@ -46,10 +46,13 @@ class Qwen3CheckpointTest(TestCase):
         config._attn_implementation = "sdpa"
         return TransformersQwen3(config).eval()
 
-    def load_backend(self, dtype="float32"):
+    def load_backend(
+        self, dtype="float32", *, device="cpu", enable_cuda_graph_decode=False, max_num_seqs=2,
+    ):
         backend = TorchCausalLMBackend(
-            str(self.path), device="cpu", dtype=dtype,
-            max_num_seqs=2, max_model_len=16, kv_block_size=4,
+            str(self.path), device=device, dtype=dtype,
+            max_num_seqs=max_num_seqs, max_model_len=16, kv_block_size=4,
+            enable_cuda_graph_decode=enable_cuda_graph_decode,
         )
         self.addCleanup(backend.release_kv_cache_storage)
         self.assertIsInstance(backend.model, Qwen3ForCausalLM)
@@ -142,6 +145,98 @@ class Qwen3CheckpointTest(TestCase):
 
         [(_, state)] = backend.prefill_chunk([[2, 3]], [None], [None], [True])
         backend.release_state(state)
+
+    def test_cuda_graph_request_on_cpu_uses_the_eager_backend(self):
+        self.reference_model().save_pretrained(self.path)
+        with self.assertLogs("tinyllm.model_executor.torch_backend.backend", level="WARNING"):
+            backend = self.load_backend(enable_cuda_graph_decode=True)
+        self.assertIsNone(backend._decode_graph)
+
+    def test_cuda_graph_capture_oom_disables_only_its_batch_size(self):
+        from tinyllm.model_executor.torch_backend.decode_graph import PagedDecodeGraph
+
+        self.reference_model().save_pretrained(self.path)
+        backend = self.load_backend()
+        graph = PagedDecodeGraph(backend, max_pages=4, max_batch_size=4)
+        store = backend.kv_cache
+        positions = [1, 4, 1, 1]
+        tables = [store.allocate(position) for position in positions]
+        for table in tables:
+            self.addCleanup(store.release, table)
+        with store.manager.reserve_batch([(table, 1) for table in tables]) as working:
+            snapshot = store.manager.snapshot()
+            with patch.object(graph, "_capture", side_effect=torch.OutOfMemoryError("capture")) as capture:
+                with self.assertLogs(graph.__module__, level="WARNING"):
+                    self.assertIsNone(graph.run([2], working[:1], [1]))
+                self.assertIsNone(graph.run([2], working[:1], [1]))
+                capture.assert_called_once()
+            with patch.object(graph, "_capture") as capture, patch.object(graph, "_stage_inputs"):
+                capture.return_value.output = torch.tensor([7, 8, 9, 99])
+                self.assertEqual(graph.run([2, 3, 4, 5], working, positions), [7, 8, 9, 99])
+                self.assertEqual(graph.run([2, 3, 4], working[:3], positions[:3]), [7, 8, 9])
+                self.assertEqual(capture.call_count, 1)
+                self.assertEqual(capture.call_args.args[0], 4)
+                self.assertEqual(graph.replays, 2)
+                self.assertEqual(store.manager.snapshot(), snapshot)
+            token_data, page_data = graph._pack_inputs(4, [2, 3, 4], working[:3], positions[:3])
+            self.assertEqual(token_data, [
+                [2, 3, 4, 0], [1, 4, 1, 0],
+                [working[0].block_ids[0] * 4 + 1, working[1].block_ids[1] * 4,
+                 working[2].block_ids[0] * 4 + 1, -1],
+            ])
+            self.assertEqual(page_data[:4], [2, 5, 2, 0])
+            self.assertEqual(page_data[8:12], working[1].block_ids + [0, 0])
+            self.assertEqual(page_data[-4:], [0, 0, 0, 0])
+
+    @skipUnless(torch.cuda.is_available(), "requires a CUDA GPU")
+    def test_cuda_graph_decode_matches_eager_across_page_boundaries(self):
+        from tinyllm.attention.triton_paged import triton
+        from tinyllm.ops.cuda_kernels import load_cuda_kernels
+
+        if triton is None or not load_cuda_kernels() or not hasattr(
+            torch.ops.tinyllm_cuda, "reshape_and_cache",
+        ):
+            self.skipTest("requires Triton and the prebuilt CUDA kernels")
+        self.reference_model().save_pretrained(self.path)
+        backend = self.load_backend(
+            device="cuda", dtype="float16", enable_cuda_graph_decode=True, max_num_seqs=8,
+        )
+        graph = backend._decode_graph
+        self.assertIsNotNone(graph)
+        store = backend.kv_cache
+        prompts = [[2, 3, 4], [6, 7, 8, 9], [11, 12], [13, 14, 15, 16, 17]]
+        graph_states, eager_states = [
+            [state for _, state in backend.prefill_chunk(prompts, [None] * 4, [None] * 4, [True] * 4)]
+            for _ in range(2)
+        ]
+        for state in graph_states + eager_states:
+            self.addCleanup(backend.release_state, state)
+        shared = store.manager.fork(graph_states[0].block_table)
+        self.addCleanup(store.release, shared)
+        shared_prefix = store.gather_layer(shared, 0)
+        batches = [(0,), (0, 1), (0, 1, 2, 3), (3, 1, 0), (2, 0, 3), (1,), (0, 2)]
+        for step, rows in enumerate(batches):
+            with self.subTest(step=step, rows=rows):
+                tokens = [5 + step + row for row in rows]
+                actual = backend.decode_step(tokens, [graph_states[row] for row in rows])
+                with patch.object(backend, "_decode_graph", None):
+                    expected = backend.decode_step(tokens, [eager_states[row] for row in rows])
+                self.assertEqual(
+                    [(token, done) for token, _, done in actual],
+                    [(token, done) for token, _, done in expected],
+                )
+                for graph_state, eager_state in zip(graph_states, eager_states):
+                    for layer in range(store.num_layers):
+                        torch.testing.assert_close(
+                            store.gather_layer(graph_state.block_table, layer),
+                            store.gather_layer(eager_state.block_table, layer),
+                        )
+
+        self.assertEqual(graph.replays, len(batches))
+        self.assertEqual(set(graph._captures), {1, 2, 4})
+        self.assertNotEqual(graph_states[0].block_table.block_ids[0], shared.block_ids[0])
+        torch.testing.assert_close(store.gather_layer(shared, 0), shared_prefix, rtol=0, atol=0)
+        self.assertIn("CUDA Graph replays: 7", backend.attention_summary())
 
     def test_decode_checks_all_rows_before_extending_any_table(self):
         self.reference_model().save_pretrained(self.path)
