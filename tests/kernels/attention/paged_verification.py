@@ -6,6 +6,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Sequence
 
 from tinyllm.kv_cache import BlockTable
+from tinyllm.model_executor.torch_backend.paged_forward import prepare_paged_batch
 
 if TYPE_CHECKING:
     from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
@@ -315,17 +316,15 @@ def compare_paged_decode_batch(
 
             for table in block_tables:
                 backend.kv_cache.append(table, 1)
-            page_table, lengths_tensor = backend.kv_cache.device_page_table(block_tables)
             backend._paged_context = {
                 "tables": block_tables,
                 "old_lengths": [length + step for length in prompt_lengths],
-                "page_table": page_table,
-                "lengths": lengths_tensor,
                 "attention_observer": partial(
                     _check_paged_decode, backend, checks=kernel_checks, step=step + 1,
                     atol=kernel_atol, rtol=kernel_rtol,
                 ),
             }
+            prepare_paged_batch(backend, backend._paged_context)
             with torch.inference_mode():
                 paged_output = backend.model(
                     input_ids=decode_ids,

@@ -11,6 +11,10 @@ from transformers.activations import ACT2FN
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from ...attention.flash_attention4 import FlashAttention4Layout, flash_attention4, load_flash_attention4
+from ...ops.activation.silu_and_mul import silu_and_mul
+from ...ops.cuda_kernels import load_cuda_kernels
+from ...ops.normalization.rms_norm import rms_norm
+from ...ops.position_encoding.rotary import apply_rotary, rotary_cos_sin
 from ..safetensors_checkpoint import SafetensorsCheckpoint
 
 
@@ -21,9 +25,7 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        states = hidden_states.float()
-        states = states * torch.rsqrt(states.square().mean(dim=-1, keepdim=True) + self.eps)
-        return self.weight * states.to(hidden_states.dtype)
+        return rms_norm(hidden_states, self.weight, self.eps)
 
 
 class RotaryEmbedding(nn.Module):
@@ -35,9 +37,7 @@ class RotaryEmbedding(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, position_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        frequencies = position_ids.float().unsqueeze(-1) * self.inv_freq
-        phases = torch.cat((frequencies, frequencies), dim=-1)
-        return phases.cos().to(hidden_states.dtype), phases.sin().to(hidden_states.dtype)
+        return rotary_cos_sin(position_ids, self.inv_freq, hidden_states.dtype)
 
 
 def rotary_embedding(config: Any, device: torch.device) -> nn.Module:
@@ -64,13 +64,8 @@ def prepare_qwen3_qkv(
     query = module.q_norm(query.view(hidden_shape)).transpose(1, 2)
     key = module.k_norm(key.view(hidden_shape)).transpose(1, 2)
     value = value.view(hidden_shape).transpose(1, 2)
-    cos, sin = (embedding.unsqueeze(1) for embedding in position_embeddings)
-
-    def rotate(states: torch.Tensor) -> torch.Tensor:
-        first, second = states.chunk(2, dim=-1)
-        return states * cos + torch.cat((-second, first), dim=-1) * sin
-
-    return rotate(query), rotate(key), value
+    query, key = apply_rotary(query, key, *position_embeddings)
+    return query, key, value
 
 
 class Qwen3Attention(nn.Module):
@@ -135,9 +130,13 @@ class Qwen3MLP(nn.Module):
         self.gate_up_proj = nn.Linear(config.hidden_size, 2 * config.intermediate_size, bias=False)
         self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_act]
+        self._use_silu_and_mul = config.hidden_act == "silu"
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        gate, up = self.gate_up_proj(hidden_states).chunk(2, dim=-1)
+        gate_up = self.gate_up_proj(hidden_states)
+        if self._use_silu_and_mul:
+            return self.down_proj(silu_and_mul(gate_up))
+        gate, up = gate_up.chunk(2, dim=-1)
         return self.down_proj(self.act_fn(gate) * up)
 
 
@@ -284,6 +283,8 @@ def load_qwen3(
         is_available = getattr(utils, f"is_flash_attn_{version}_available", None)
         if is_available is not None and not is_available():
             raise ImportError(f"{attention_backend} is unavailable in this PyTorch/CUDA environment")
+    if device.type == "cuda":
+        load_cuda_kernels()
     config._attn_implementation = attention_backend
     # Meta parameters retain names and shapes without initializing a second copy of the weights.
     with torch.device("meta"):

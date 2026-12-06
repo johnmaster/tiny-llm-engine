@@ -143,6 +143,10 @@ class TorchCausalLMBackend:
         self._paged_context: dict[str, Any] | None = None
         self._paged_decode_enabled = self.model_adapter is not None
         if self._paged_decode_enabled:
+            if self.device.type == "cuda":
+                from ...ops.cuda_kernels import load_cuda_kernels
+
+                load_cuda_kernels()
             self._paged_attention_calls = [0] * len(self._attention_modules)
             self._paged_prefill_calls = [0] * len(self._attention_modules)
             paged_forward.install_paged_attention(self)
@@ -468,13 +472,11 @@ class TorchCausalLMBackend:
             max_past = max(old_lengths, default=0)
             width = max(chunk_lengths)
             if use_paged_prefill:
-                page_table, _ = self.kv_cache.device_page_table(tables)
                 self._paged_context = {
                     "mode": "prefill",
                     "tables": tables,
                     "old_lengths": old_lengths,
                     "query_lengths": chunk_lengths,
-                    "page_table": page_table,
                     "old_lengths_tensor": torch.tensor(
                         old_lengths, dtype=torch.int32, device=self.device
                     ),
@@ -484,6 +486,7 @@ class TorchCausalLMBackend:
                 }
                 if attention_observer is not None:
                     self._paged_context["attention_observer"] = attention_observer
+                paged_forward.prepare_paged_batch(self, self._paged_context)
 
             past_key_values = None
             if max_past and not use_paged_prefill:

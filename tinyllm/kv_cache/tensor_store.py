@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import Any
 
 from .cuda_vmm import CudaVirtualBuffer, probe_cuda_vmm
@@ -121,6 +122,32 @@ class PagedKVTensorStore:
         lengths = torch.tensor([table.token_count for table in tables],
                                dtype=torch.int32, device=self.device)
         return page_table, lengths
+
+    def device_append_slots(
+        self, tables: Sequence[BlockTable], old_lengths: Sequence[int],
+        query_lengths: Sequence[int],
+    ) -> Any:
+        """Map each valid token to a writable physical slot, padding rows with -1."""
+        if not tables or len(tables) != len(old_lengths) or len(tables) != len(query_lengths):
+            raise ValueError("KV append metadata must match the batch size")
+        width = max(query_lengths)
+        rows = []
+        for table, start, length in zip(tables, old_lengths, query_lengths):
+            if start < 0 or length < 0 or start + length > table.token_count:
+                raise ValueError("K/V write is outside the table's valid token range")
+            slots = []
+            position = start
+            end = start + length
+            while position < end:
+                logical_block, offset = divmod(position, self.block_size)
+                block_id = self.manager.ensure_writable(table, logical_block)
+                count = min(end - position, self.block_size - offset)
+                first_slot = block_id * self.block_size + offset
+                slots.extend(range(first_slot, first_slot + count))
+                position += count
+            slots.extend([-1] * (width - length))
+            rows.append(slots)
+        return self.torch.tensor(rows, dtype=self.torch.int64, device=self.device)
 
     def write_layer(self, table: BlockTable, layer_idx: int, start: int,
                     key: Any, value: Any) -> None:

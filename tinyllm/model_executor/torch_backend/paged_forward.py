@@ -40,6 +40,45 @@ def _layer_pages(
     return store.layer_pages(layer_idx, required_blocks=required_blocks)
 
 
+def prepare_paged_batch(backend: TorchCausalLMBackend, context: dict[str, Any]) -> None:
+    """Prepare page and write mappings once, before the model runs any layer."""
+    tables = context["tables"]
+    if "query_lengths" not in context:
+        context["query_lengths"] = [1] * len(tables)
+    if backend.device.type == "cuda":
+        op = getattr(backend.torch.ops.tinyllm_cuda, "reshape_and_cache", None)
+        if op is not None:
+            # Resolve write ownership before exporting the page table, since a
+            # copy-on-write can change the physical block ID.
+            context["cache_slots"] = backend.kv_cache.device_append_slots(
+                tables, context["old_lengths"], context["query_lengths"],
+            )
+    context["page_table"], context["lengths"] = backend.kv_cache.device_page_table(tables)
+
+
+def _write_paged_kv(
+    backend: TorchCausalLMBackend, context: dict[str, Any],
+    layer_idx: int, key: Any, value: Any,
+) -> tuple[Any, Any]:
+    store = backend.kv_cache
+    tables = context["tables"]
+    slots = context.get("cache_slots")
+    if slots is not None and key.dtype == value.dtype == store.dtype:
+        key_pages, value_pages = _layer_pages(store, layer_idx, tables)
+        backend.torch.ops.tinyllm_cuda.reshape_and_cache(key, value, key_pages, value_pages, slots)
+        return key_pages, value_pages
+
+    for row, (table, start, length) in enumerate(
+        zip(tables, context["old_lengths"], context["query_lengths"])
+    ):
+        store.write_layer(
+            table, layer_idx, start,
+            key[row, :, :length, :].transpose(0, 1),
+            value[row, :, :length, :].transpose(0, 1),
+        )
+    return _layer_pages(store, layer_idx, tables)
+
+
 def _paged_attention_forward(
     backend: TorchCausalLMBackend,
     module: Any,
@@ -51,6 +90,9 @@ def _paged_attention_forward(
     if backend.model_adapter is None:
         raise RuntimeError("paged attention was called without a registered model adapter")
     batch_size, query_length, _ = hidden_states.shape
+    is_prefill = context.get("mode") == "prefill"
+    if not is_prefill and query_length != 1:
+        raise RuntimeError("paged decode only supports one query token per sequence")
     query, key, value = backend.model_adapter.project_qkv(
         backend, module, hidden_states, kwargs
     )
@@ -58,17 +100,8 @@ def _paged_attention_forward(
     layer_idx = backend.model_adapter.layer_index(module)
     scale = backend.model_adapter.attention_scale(module)
     observer = context.get("attention_observer")
-    if context.get("mode", "decode") == "prefill":
-        query_lengths = context["query_lengths"]
-        for row, (table, old_length, valid_length) in enumerate(zip(
-            context["tables"], context["old_lengths"], query_lengths
-        )):
-            backend.kv_cache.write_layer(
-                table, layer_idx, old_length,
-                key[row, :, :valid_length, :].permute(1, 0, 2).contiguous(),
-                value[row, :, :valid_length, :].permute(1, 0, 2).contiguous(),
-            )
-        key_pages, value_pages = _layer_pages(backend.kv_cache, layer_idx, context["tables"])
+    key_pages, value_pages = _write_paged_kv(backend, context, layer_idx, key, value)
+    if is_prefill:
         attention_output = paged_prefill_attention(
             query, key_pages, value_pages, context["page_table"],
             context["old_lengths_tensor"], context["query_lengths_tensor"], scale,
@@ -80,16 +113,6 @@ def _paged_attention_forward(
         attention_output = attention_output.transpose(1, 2).contiguous()
         backend._paged_prefill_calls[layer_idx] += 1
     else:
-        if query_length != 1:
-            raise RuntimeError("paged decode only supports one query token per sequence")
-        for row, (table, old_length) in enumerate(
-            zip(context["tables"], context["old_lengths"])
-        ):
-            backend.kv_cache.write_layer(
-                table, layer_idx, old_length,
-                key[row, :, 0, :].unsqueeze(0), value[row, :, 0, :].unsqueeze(0),
-            )
-        key_pages, value_pages = _layer_pages(backend.kv_cache, layer_idx, context["tables"])
         attention_output = paged_decode_attention(
             query[:, :, 0, :], key_pages, value_pages, context["page_table"],
             context["lengths"], scale,
@@ -119,9 +142,7 @@ def decode_step_paged(
         "old_lengths": old_lengths,
     }
     try:
-        backend._paged_context["page_table"], backend._paged_context["lengths"] = (
-            backend.kv_cache.device_page_table(backend._paged_context["tables"])
-        )
+        prepare_paged_batch(backend, backend._paged_context)
         with torch.inference_mode():
             output = backend.model(
                 input_ids=ids,
