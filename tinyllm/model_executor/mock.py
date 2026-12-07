@@ -6,7 +6,7 @@ from ..kv_cache import PrefixMatch
 
 
 class MockBackend:
-    eos_token_id = None
+    eos_token_id: int | Sequence[int] | None = None
 
     def encode(self, prompt: str) -> list[int]:
         return list(prompt.encode("utf-8"))

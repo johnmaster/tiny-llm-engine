@@ -5,6 +5,19 @@ Prefix caching is enabled by default for backends with a paged KV cache. Use
 `--disable-prefix-caching` on the CLI or `EngineConfig(enable_prefix_caching=False)`
 in Python to turn it off.
 
+## Tests
+
+- `tests/unit/` covers scheduler and KV cache behavior.
+- `tests/integration/` covers Qwen3 checkpoint loading and backend inference.
+- `tests/kernels/` covers operators and paged attention correctness.
+- `tests/e2e/` contains engine validation scripts that use a model checkpoint.
+
+Run the `unittest` suite from the repository root.
+
+```bash
+python -m unittest discover -s tests -t . -v
+```
+
 ## Build the CUDA C++ kernels
 
 From the repository root, use the same CUDA PyTorch environment that will run
@@ -12,7 +25,7 @@ inference. The build requires the CUDA toolkit (`nvcc`) and Ninja.
 
 ```bash
 python -m tinyllm.ops.build_cuda_kernels
-python -m unittest tests.test_rms_norm tests.test_rotary tests.test_silu_and_mul tests.test_reshape_and_cache -v
+python -m unittest discover -s tests/kernels -t . -v
 ```
 
 The builder discovers `.cu` files recursively under `tinyllm/ops/` and compiles
@@ -59,7 +72,7 @@ Hugging Face model ID or local model path.
 | --- | --- |
 | Paged prefill correctness | `python -m tests.kernels.attention.compare_paged_prefill --model <model>` |
 | Paged decode correctness | `python -m tests.kernels.attention.compare_paged_decode --model <model>` |
-| CUDA Graph decode correctness | `python -m unittest tests.test_qwen3_checkpoint.Qwen3CheckpointTest.test_cuda_graph_decode_matches_eager_across_page_boundaries -v` |
+| CUDA Graph decode correctness | `python -m unittest tests.integration.test_qwen3_checkpoint.Qwen3CheckpointTest.test_cuda_graph_decode_matches_eager_across_page_boundaries -v` |
 | Chunked prefill and request interleaving | `python -m tests.e2e.verify_chunked_prefill --model <model>` |
 | Prefix cache reuse | `python -m tests.e2e.verify_prefix_cache --model <model>` |
 | Scheduler and KV page reuse | `python -m tests.e2e.verify_scheduler_churn --model <model>` |

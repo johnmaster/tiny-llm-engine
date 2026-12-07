@@ -15,7 +15,7 @@ from typing import Any, Sequence
 from ...kv_cache import BlockTable, PagedKVTensorStore, PrefixMatch
 from ...kv_cache.cuda_vmm import CudaVMMOutOfMemory
 from ..adapters import resolve_model_adapter
-from ..interfaces import BackendBatchOutOfMemory, BackendFatalError, RequestBatchError
+from ..interfaces import BackendBatchOutOfMemory, BackendFatalError, RequestBatchError, is_eos_token
 from . import paged_forward
 from .decode_graph import PagedDecodeGraph
 
@@ -89,7 +89,7 @@ class TorchCausalLMBackend:
                  enable_cuda_graph_decode: bool = False):
         try:
             import torch
-            from transformers import AutoConfig, AutoTokenizer
+            from transformers import AutoConfig, AutoTokenizer, GenerationConfig
         except ImportError as exc:
             raise RuntimeError("GPU backend requires: pip install -e '.[gpu]'") from exc
 
@@ -104,7 +104,6 @@ class TorchCausalLMBackend:
             if self.tokenizer.eos_token_id is None:
                 raise RuntimeError("tokenizer needs a pad_token_id or eos_token_id")
             self.tokenizer.pad_token = self.tokenizer.eos_token
-        self.eos_token_id = self.tokenizer.eos_token_id
         self.device = torch.device(device)
         config = AutoConfig.from_pretrained(model_name_or_path)
         self.model = self._load_model(model_name_or_path, config, model_dtype, attention_backend)
@@ -116,6 +115,18 @@ class TorchCausalLMBackend:
             )
         self.attention_backend = attention_backend
         config = getattr(self.model.config, "text_config", None) or self.model.config
+        generation_config = getattr(self.model, "generation_config", None)
+        if generation_config is None:
+            # The native model loader only loads the model config and weights.
+            try:
+                generation_config = GenerationConfig.from_pretrained(model_name_or_path)
+            except OSError:
+                pass
+        self.eos_token_id = getattr(generation_config, "eos_token_id", None)
+        if self.eos_token_id is None:
+            self.eos_token_id = getattr(config, "eos_token_id", None)
+        if self.eos_token_id is None:
+            self.eos_token_id = self.tokenizer.eos_token_id
         self._vocab_size = getattr(config, "vocab_size", None)
         self._fatal_error: str | None = None
         self.model_adapter = resolve_model_adapter(config)
@@ -603,7 +614,7 @@ class TorchCausalLMBackend:
             if len(next_tokens) != len(states):
                 raise BackendFatalError("model returned the wrong decode batch size")
             results = [
-                (token, state, self.eos_token_id is not None and token == self.eos_token_id)
+                (token, state, is_eos_token(token, self.eos_token_id))
                 for token, state in zip(next_tokens, states)
             ]
         return results

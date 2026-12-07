@@ -19,7 +19,8 @@ def main() -> None:
                         help="maximum waiting requests to consider when the queue head cannot fit")
     parser.add_argument("--kv-admission-watermark-blocks", type=int,
                         default=EngineConfig.kv_admission_watermark_blocks,
-                        help="KV blocks to leave free for decode when adding concurrent requests")
+                        help="KV blocks to leave free for decode on concurrent admission (default: auto, "
+                             "1%% of the pool rounded up, capped at --max-num-seqs)")
     parser.add_argument("--prefill-chunk-size", type=int, default=128,
                         help="maximum prompt tokens processed per sequence per iteration")
     parser.add_argument("--prefill-backend", choices=("hf", "triton_paged"), default="hf",

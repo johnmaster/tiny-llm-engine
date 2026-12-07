@@ -1,6 +1,7 @@
 """Interface between scheduling and model execution."""
 from __future__ import annotations
-from typing import Protocol, Sequence
+from collections.abc import Sequence
+from typing import Protocol
 
 from ..kv_cache import PrefixMatch
 
@@ -21,6 +22,13 @@ class BackendBatchOutOfMemory(RuntimeError):
     """Execution ran out of memory and left input state safe to retry."""
 
 
+def is_eos_token(token: int, eos_token_id: int | Sequence[int] | None) -> bool:
+    """Check a generated token against the backend's configured EOS IDs."""
+    if isinstance(eos_token_id, Sequence):
+        return token in eos_token_id
+    return token == eos_token_id
+
+
 class ModelBackend(Protocol):
     """Execute batched decode and chunked prefill.
 
@@ -28,7 +36,7 @@ class ModelBackend(Protocol):
     must leave input state reusable.
     BackendFatalError signals that further calls on this backend are unsafe.
     """
-    eos_token_id: int | None
+    eos_token_id: int | Sequence[int] | None
 
     def encode(self, prompt: str) -> list[int]: ...
     def decode(self, tokens: Sequence[int]) -> str: ...

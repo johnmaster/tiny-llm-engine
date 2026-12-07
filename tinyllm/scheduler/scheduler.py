@@ -11,7 +11,7 @@ from ..config import EngineConfig
 from ..core import Request, RequestStatus
 from ..kv_cache import ExactPrefixCache, KVBatchCapacityError
 from ..model_executor.interfaces import (
-    BackendBatchOutOfMemory, BackendFatalError, ModelBackend, RequestBatchError,
+    BackendBatchOutOfMemory, BackendFatalError, ModelBackend, RequestBatchError, is_eos_token,
 )
 
 
@@ -29,6 +29,9 @@ class Scheduler:
         self._waiting: deque[Request] = deque()
         self._running: list[Request] = []
         self._kv_blocked: dict[str, tuple[int, str]] = {}
+        self._preemption_count = 0
+        self._replay_count = 0
+        self._kv_blocked_events = 0
         self._lock = RLock()
         # Serialize the full scheduler step, including calls into the backend.
         # _lock only protects scheduler state and is deliberately released
@@ -39,6 +42,12 @@ class Scheduler:
         self._prefill_rotation = 0
         manager = getattr(getattr(backend, "kv_cache", None), "manager", None)
         self._kv_manager = manager
+        watermark = self.config.kv_admission_watermark_blocks
+        if watermark is None:
+            pool_blocks = manager.num_blocks if manager is not None else 0
+            # Leave up to one block per sequence for the next decode step.
+            watermark = min(self.max_num_seqs, (pool_blocks + 99) // 100)
+        self._kv_admission_watermark_blocks = watermark
         self.prefix_cache = (
             ExactPrefixCache(manager, self.config.max_prefix_cache_blocks)
             if self.config.enable_prefix_caching and manager is not None else None
@@ -210,18 +219,21 @@ class Scheduler:
                 self._waiting = deque(sorted(self._waiting, key=lambda req: req._arrival_order))
 
     def _preempt_newest(self, requeued: list[Request]) -> bool:
-        """Remove the most recently submitted active request under the state lock.
+        """Preempt the newest active request with KV blocks under the state lock.
 
-        Release its KV and stage it for requeue if cleanup succeeds. Return
-        whether a victim was found, even if cleanup failed.
+        If none hold blocks, preempt the newest active request. Release its KV
+        and stage it for requeue if cleanup succeeds. Return whether a victim
+        was found, even if cleanup failed.
         """
         victim = max(
             (req for req in self._running if req.status == RequestStatus.RUNNING),
-            key=lambda req: req._arrival_order, default=None,
+            key=lambda req: (self._allocated_blocks(req) > 0, req._arrival_order),
+            default=None,
         )
         if victim is None:
             return False
         self._running.remove(victim)
+        self._preemption_count += 1
         self._kv_blocked.pop(victim.request_id, None)
         if self._reset_for_requeue(victim):
             requeued.append(victim)
@@ -309,10 +321,10 @@ class Scheduler:
     ) -> None:
         """Execute a batch and apply successful outputs one row at a time.
 
-        Retry healthy rows after a row error. On decode KV pressure, reclaim or
-        preempt before retrying the batch. Other recoverable capacity errors
-        can split the batch, defer an unstarted request, or block an active
-        prefill. A single-row prefill OOM can also shrink its chunk. Apply
+        Retry healthy rows after a row error. On decode KV pressure, try to
+        reclaim or preempt before falling back to smaller batches. Single-row
+        capacity errors can defer an unstarted request or block an active
+        request. A single-row prefill OOM can also shrink its chunk. Apply
         results under the state lock and stop scheduling on a fatal backend error.
         """
         pending = [requests]
@@ -330,11 +342,12 @@ class Scheduler:
                 pending.append(batch[:exc.row] + batch[exc.row + 1:])
             except (KVBatchCapacityError, BackendBatchOutOfMemory) as exc:
                 # Both errors guarantee that this attempt left input KV state reusable.
-                if isinstance(exc, KVBatchCapacityError) and preempted is not None:
-                    if self._make_decode_room(exc, preempted):
-                        pending.append(batch)
-                    else:
-                        self._fail_requests(batch, exc)
+                if (
+                    isinstance(exc, KVBatchCapacityError)
+                    and preempted is not None
+                    and self._make_decode_room(exc, preempted)
+                ):
+                    pending.append(batch)
                 elif len(batch) > 1:
                     mid = len(batch) // 2
                     pending.extend((batch[mid:], batch[:mid]))
@@ -344,7 +357,10 @@ class Scheduler:
                         deferred.extend(batch)
                     elif self._kv_manager is not None and exc.required_blocks is not None:
                         with self._lock:
-                            self._kv_blocked[req.request_id] = (exc.required_blocks, str(exc))
+                            if req.status == RequestStatus.RUNNING:
+                                if req.request_id not in self._kv_blocked:
+                                    self._kv_blocked_events += 1
+                                self._kv_blocked[req.request_id] = (exc.required_blocks, str(exc))
                     else:
                         self._fail_requests(batch, exc)
                 elif shrink_prefill is not None and shrink_prefill(batch[0]):
@@ -386,6 +402,8 @@ class Scheduler:
         rebuild KV while preserving the tokens that were already emitted.
         """
         token, state = output
+        if req._replay_tokens is not None and req.prefill_cursor == req.prefix_cached_tokens:
+            self._replay_count += 1
         req.state = state
         req.prefill_cursor += chunk_size
         req.prefill_chunks += 1
@@ -446,6 +464,14 @@ class Scheduler:
         block_size = self._kv_manager.block_size
         return (tokens + block_size - 1) // block_size
 
+    @staticmethod
+    def _allocated_blocks(req: Request) -> int:
+        """Count blocks in the request's KV state or retained prefix match."""
+        table = getattr(req.state, "block_table", None)
+        if table is None and req.prefix_match is not None:
+            table = req.prefix_match.block_table
+        return table.num_blocks if table is not None else 0
+
     def _admit_waiting(self) -> None:
         """Move fitting requests into the running queue under the state lock.
 
@@ -457,17 +483,13 @@ class Scheduler:
             for req in self._running:
                 if req.prefill_cursor >= len(req._prefill_tokens):
                     continue
-                table = getattr(req.state, "block_table", None)
-                if table is None and req.prefix_match is not None:
-                    table = req.prefix_match.block_table
-                allocated = table.num_blocks if table is not None else 0
-                reserved += self._admission_blocks(req) - allocated
+                reserved += self._admission_blocks(req) - self._allocated_blocks(req)
 
         scan_limit = self.config.admission_scan_limit
         while self._waiting and len(self._running) < self.max_num_seqs:
             head = self._waiting[0]
             limit = 1 if head._admission_bypasses >= _MAX_WAITING_HEAD_BYPASSES else scan_limit
-            watermark = self.config.kv_admission_watermark_blocks if self._running else 0
+            watermark = self._kv_admission_watermark_blocks if self._running else 0
             candidate = self._find_admission(reserved + watermark, limit)
             if candidate is None:
                 break
@@ -569,7 +591,7 @@ class Scheduler:
         """Check whether the request reached its output limit or emitted EOS."""
         eos = getattr(self.backend, "eos_token_id", None)
         return len(req.output_tokens) >= req.max_tokens or (
-            eos is not None and bool(req.output_tokens) and req.output_tokens[-1] == eos
+            bool(req.output_tokens) and is_eos_token(req.output_tokens[-1], eos)
         )
 
     def _finish(self, req: Request) -> None:
@@ -688,12 +710,15 @@ class Scheduler:
                 self.prefix_cache.clear()
 
     def stats(self) -> dict[str, Any]:
-        """Return queue, KV wait, configuration, and prefix-cache statistics."""
+        """Return current queue sizes and cumulative scheduler and cache counters."""
         with self._lock:
             stats = {
                 "waiting": len(self._waiting),
                 "running": len(self._running),
                 "kv_blocked": len(self._kv_blocked),
+                "preemption_count": self._preemption_count,
+                "replay_count": self._replay_count,
+                "kv_blocked_events": self._kv_blocked_events,
                 "max_num_seqs": self.max_num_seqs,
                 "max_model_len": self.config.max_model_len,
                 "max_num_batched_tokens": self.config.max_num_batched_tokens,

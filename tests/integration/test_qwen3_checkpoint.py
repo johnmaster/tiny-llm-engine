@@ -146,6 +146,21 @@ class Qwen3CheckpointTest(TestCase):
         [(_, state)] = backend.prefill_chunk([[2, 3]], [None], [None], [True])
         backend.release_state(state)
 
+    def test_native_backend_uses_all_generation_config_eos_ids(self):
+        reference = self.reference_model()
+        reference.generation_config.eos_token_id = [1, 3]
+        reference.save_pretrained(self.path)
+        backend = self.load_backend()
+        self.assertEqual(backend.eos_token_id, [1, 3])
+
+        prefilled = backend.prefill_chunk([[2], [2]], [None, None], [None, None], [True, True])
+        states = [state for _, state in prefilled]
+        for state in states:
+            self.addCleanup(backend.release_state, state)
+        with patch.object(backend, "_decode_step_paged", return_value=[3, 4]):
+            decoded = backend.decode_step([2, 2], states)
+        self.assertEqual([(token, done) for token, _, done in decoded], [(3, True), (4, False)])
+
     def test_cuda_graph_request_on_cpu_uses_the_eager_backend(self):
         self.reference_model().save_pretrained(self.path)
         with self.assertLogs("tinyllm.model_executor.torch_backend.backend", level="WARNING"):

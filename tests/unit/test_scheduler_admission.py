@@ -38,6 +38,21 @@ class _BlockBackend(MockBackend):
 
 
 class SchedulerAdmissionTest(TestCase):
+    def test_stops_on_configured_eos_during_prefill_or_decode(self):
+        cases = ((ord("O"), b"O"), ([ord("O"), 0], b"O"), ([0, ord(",")], b"O,"))
+        for eos, expected in cases:
+            with self.subTest(eos=eos):
+                backend = MockBackend()
+                backend.eos_token_id = eos
+                scheduler = Scheduler(backend)
+                req = scheduler.add_request("a", max_tokens=5)
+
+                for _ in expected:
+                    scheduler.step()
+
+                self.assertEqual(req.status, "finished")
+                self.assertEqual(bytes(req.output_tokens), expected)
+
     def test_admits_a_small_request_when_the_queue_head_does_not_fit(self):
         backend = _BlockBackend(num_blocks=3)
         scheduler = Scheduler(backend, EngineConfig(max_num_seqs=3))
@@ -71,6 +86,34 @@ class SchedulerAdmissionTest(TestCase):
         scheduler.step()
         self.assertEqual((first.status, second.status, third.status), ("running", "running", "waiting"))
         self.assertEqual(backend.kv_cache.manager.free_blocks, 1)
+
+    def test_auto_admission_watermark_scales_with_pool_and_respects_override(self):
+        cases = (
+            (200, None, 2, "waiting"),
+            (200, 1, 2, "finished"),
+            (200, 0, 1, "finished"),
+            (1000, None, 3, "finished"),
+        )
+        for pool_blocks, watermark, free_blocks, expected in cases:
+            with self.subTest(pool_blocks=pool_blocks, watermark=watermark):
+                backend = _BlockBackend(num_blocks=pool_blocks)
+                scheduler = Scheduler(backend, EngineConfig(
+                    max_num_seqs=2, enable_prefix_caching=False,
+                    kv_admission_watermark_blocks=watermark,
+                ))
+                manager = backend.kv_cache.manager
+                held = manager.allocate((pool_blocks - free_blocks - 1) * manager.block_size)
+                self.addCleanup(manager.release, held)
+                first = scheduler.add_request("a", max_tokens=2)
+                scheduler.step()
+                self.assertEqual(first.status, "running")
+                self.assertEqual(manager.free_blocks, free_blocks)
+
+                second = scheduler.add_request("b", max_tokens=1)
+                scheduler.step()
+                self.assertEqual(second.status, expected)
+                scheduler.step()
+                self.assertEqual(second.status, "finished")
 
     def test_limits_bypasses_across_steps_until_the_queue_head_fits(self):
         backend = _BlockBackend(num_blocks=3)
@@ -233,6 +276,24 @@ class SchedulerAdmissionTest(TestCase):
         self.assertEqual(peer.status, "finished")
         self.assertEqual(peer.output_tokens, [1, 1, 1])
 
+    def test_decode_preemption_skips_a_newly_admitted_request_without_blocks(self):
+        backend = _BlockBackend(num_blocks=3)
+        scheduler = Scheduler(backend, EngineConfig(
+            enable_prefix_caching=False, kv_admission_watermark_blocks=0,
+        ))
+        first = scheduler.add_request("abcd", max_tokens=2)
+        peer = scheduler.add_request("efgh", max_tokens=2)
+        scheduler.step()
+        peer_table = peer.state.block_table
+        newcomer = scheduler.add_request("i", max_tokens=1)
+
+        with patch.object(backend, "decode_step", wraps=backend.decode_step) as decode:
+            scheduler.step()
+
+        self.assertEqual([len(call.args[1]) for call in decode.call_args_list], [2, 1])
+        self.assertEqual((first.status, peer.status, newcomer.status), ("finished", "waiting", "finished"))
+        self.assertTrue(peer_table.released)
+
     def test_decode_retries_the_remaining_rows_as_one_batch(self):
         backend = _BlockBackend(num_blocks=4)
         scheduler = Scheduler(backend, EngineConfig(enable_prefix_caching=False, max_num_seqs=3))
@@ -251,6 +312,32 @@ class SchedulerAdmissionTest(TestCase):
         self.assertEqual([len(call.args[1]) for call in run.call_args_list], [3, 2])
         self.assertEqual(completed_batches, [2])
         self.assertEqual([req.status for req in requests], ["finished", "finished", "waiting"])
+
+    def test_decode_splits_batch_when_capacity_error_lacks_required_blocks(self):
+        backend = _BlockBackend(num_blocks=2)
+        scheduler = Scheduler(backend, EngineConfig(
+            enable_prefix_caching=False, kv_admission_watermark_blocks=0,
+        ))
+        has_room = scheduler.add_request("a", max_tokens=3)
+        needs_block = scheduler.add_request("bcde", max_tokens=2)
+        scheduler.step()
+        self.assertEqual(backend.kv_cache.manager.free_blocks, 0)
+        decode_step = backend.decode_step
+
+        def decode(tokens, states):
+            try:
+                return decode_step(tokens, states)
+            except KVBatchCapacityError as exc:
+                raise KVBatchCapacityError(str(exc)) from exc
+
+        with patch.object(backend, "decode_step", side_effect=decode) as run:
+            scheduler.step()
+
+        self.assertEqual([len(call.args[1]) for call in run.call_args_list], [2, 1, 1])
+        self.assertEqual((has_room.status, needs_block.status), ("running", "failed"))
+        self.assertEqual(has_room.output_tokens, [1, 1])
+        scheduler.step()
+        self.assertEqual(has_room.status, "finished")
 
     def test_capacity_stall_preempts_then_replays_the_newest_request(self):
         backend = _BlockBackend(num_blocks=4)
@@ -279,10 +366,16 @@ class SchedulerAdmissionTest(TestCase):
             self.assertTrue(released_table.released)
             self.assertFalse(second.ready.is_set())
 
-            self.assertEqual(scheduler.stats()["kv_blocked"], 0)
+            stats = scheduler.stats()
+            self.assertEqual(stats["kv_blocked"], 0)
+            self.assertEqual(stats["kv_blocked_events"], 0)
+            self.assertEqual(stats["preemption_count"], 1)
+            self.assertEqual(stats["replay_count"], 0)
             with patch.object(backend, "prefill_chunk", wraps=backend.prefill_chunk) as prefill:
                 scheduler.step()
+                self.assertEqual(scheduler.stats()["replay_count"], 1)
                 scheduler.step()
+                self.assertEqual(scheduler.stats()["replay_count"], 1)
             self.assertEqual([call.args[0] for call in prefill.call_args_list], [[list(b"efg")], [[1]]])
             self.assertEqual([call.args[3] for call in prefill.call_args_list], [[False], [False]])
             self.assertEqual(second.output_tokens, [1, 2])
@@ -311,6 +404,10 @@ class SchedulerAdmissionTest(TestCase):
         self.assertEqual(second.status, "waiting")
         self.assertEqual(second.prefill_cursor, 0)
         self.assertEqual(second.output_tokens, [])
+        stats = scheduler.stats()
+        self.assertEqual(stats["preemption_count"], 1)
+        self.assertEqual(stats["kv_blocked"], 1)
+        self.assertEqual(stats["kv_blocked_events"], 2)
         scheduler.step()
         self.assertEqual(first.status, "finished")
         scheduler.step()
@@ -318,6 +415,10 @@ class SchedulerAdmissionTest(TestCase):
         scheduler.step()
         self.assertEqual(second.status, "finished")
         self.assertEqual(second.output_tokens, [1])
+        stats = scheduler.stats()
+        self.assertEqual(stats["replay_count"], 0)
+        self.assertEqual(stats["kv_blocked"], 0)
+        self.assertEqual(stats["kv_blocked_events"], 2)
 
     def test_blocked_decode_reclaims_cache_only_pages_before_failing(self):
         backend = _BlockBackend(num_blocks=2)
