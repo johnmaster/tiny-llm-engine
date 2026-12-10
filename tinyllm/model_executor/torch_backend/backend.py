@@ -9,13 +9,14 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import chain
 from numbers import Integral
 from typing import Any, Sequence
 
 from ...kv_cache import BlockTable, PagedKVTensorStore, PrefixMatch
 from ...kv_cache.cuda_vmm import CudaVMMOutOfMemory
 from ..adapters import resolve_model_adapter
-from ..interfaces import BackendBatchOutOfMemory, BackendFatalError, RequestBatchError, is_eos_token
+from ..interfaces import BatchInput, BackendBatchOutOfMemory, BackendFatalError, RequestBatchError, is_eos_token
 from . import paged_forward
 from .decode_graph import PagedDecodeGraph
 
@@ -130,6 +131,11 @@ class TorchCausalLMBackend:
         self._vocab_size = getattr(config, "vocab_size", None)
         self._fatal_error: str | None = None
         self.model_adapter = resolve_model_adapter(config)
+        self._supports_packed_forward = False
+        if self.model_adapter is not None and self.model_adapter.name == "qwen3":
+            from ..models.qwen3 import Qwen3ForCausalLM
+
+            self._supports_packed_forward = isinstance(self.model, Qwen3ForCausalLM)
         self.paged_prefill_block_m = paged_prefill_block_m
         self.paged_prefill_block_n = paged_prefill_block_n
         self._configure_attention_layers(attention_backend)
@@ -479,6 +485,57 @@ class TorchCausalLMBackend:
             raise
         finally:
             self._paged_context = None
+
+    def execute_batch(
+        self, rows: Sequence[BatchInput], *, prefill_backend: str = "packed",
+    ) -> list[tuple[int | None, object, bool]]:
+        """Run a token batch using packed native Qwen3 or a compatible backend."""
+        if not rows:
+            return []
+        packed = prefill_backend == "packed" and self._supports_packed_forward
+        if all(row.decode for row in rows) and (
+            not packed or (self.device.type == "cuda" and paged_forward.triton is not None)
+        ):
+            return self.decode_step([row.tokens[0] for row in rows], [row.state for row in rows])
+        if packed:
+            return self._execute_packed(rows)
+        results = self.prefill_chunk(
+            [row.tokens for row in rows], [row.state for row in rows],
+            [row.prefix_match for row in rows], [row.sample for row in rows],
+            prefill_backend="hf" if prefill_backend == "packed" else prefill_backend,
+        )
+        return [(token, state, token is not None and is_eos_token(token, self.eos_token_id))
+                for token, state in results]
+
+    def _execute_packed(self, rows: Sequence[BatchInput]) -> list[tuple[int | None, object, bool]]:
+        torch, device = self.torch, self.device
+        originals = [self._validate_row(index, row.tokens, row.state, row.prefix_match)
+                     for index, row in enumerate(rows)]
+        old_lengths = [table.token_count if table is not None else 0 for table in originals]
+        query_lengths = [len(row.tokens) for row in rows]
+        with self._execution_scope(), self.kv_cache.manager.reserve_batch(
+            zip(originals, query_lengths),
+        ) as tables, torch.inference_mode():
+            self._paged_context = paged_forward.prepare_packed_batch(self, tables, old_lengths, query_lengths)
+            input_ids = torch.tensor(list(chain.from_iterable(row.tokens for row in rows)),
+                                     dtype=torch.long, device=device)
+            positions = list(chain.from_iterable(range(old, old + count)
+                                                for old, count in zip(old_lengths, query_lengths)))
+            position_ids = torch.tensor(positions, dtype=torch.long, device=device)
+            ends = self._paged_context["query_start_loc"][1:]
+            sampled_positions = [end - 1 for row, end in zip(rows, ends) if row.sample]
+            logits_indices = torch.tensor(sampled_positions, dtype=torch.long, device=device)
+            result = self.model(input_ids=input_ids, position_ids=position_ids,
+                                use_cache=False, logits_indices=logits_indices, return_dict=True)
+            if result.logits.size(0) != len(sampled_positions):
+                raise BackendFatalError("model returned the wrong number of packed logits")
+            sampled = iter(result.logits.argmax(dim=-1).tolist())
+            outputs = []
+            for row, original, table in zip(rows, originals, tables):
+                token = next(sampled) if row.sample else None
+                state = _SequenceState(original if original is not None else table)
+                outputs.append((token, state, token is not None and is_eos_token(token, self.eos_token_id)))
+        return outputs
 
     def prefill_chunk(
         self,

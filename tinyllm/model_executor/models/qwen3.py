@@ -89,6 +89,11 @@ class Qwen3Attention(nn.Module):
         self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         query, key, value = self.qkv_proj(hidden_states).split(self.qkv_sizes, dim=-1)
+        if hidden_states.ndim == 2:
+            query, key, value = prepare_qwen3_qkv(
+                self, query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0), position_embeddings,
+            )
+            return (query[0].transpose(0, 1), key[0].transpose(0, 1), value[0].transpose(0, 1))
         return prepare_qwen3_qkv(self, query, key, value, position_embeddings)
 
     def forward(
@@ -101,6 +106,8 @@ class Qwen3Attention(nn.Module):
         is_causal: bool,
         flash_attention4_layout: FlashAttention4Layout | None = None,
     ) -> tuple[torch.Tensor, None]:
+        if hidden_states.ndim == 2:
+            raise RuntimeError("packed Qwen3 input requires paged attention")
         query, key, value = self.project_qkv(hidden_states, position_embeddings)
         if past_key_values is not None:
             key, value = past_key_values.update(key, value, self.layer_idx)
@@ -169,7 +176,10 @@ class Qwen3Model(nn.Module):
         **attention_inputs: Any,
     ) -> torch.Tensor:
         hidden_states = self.embed_tokens(input_ids)
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        if input_ids.ndim == 1:
+            position_embeddings = self.rotary_emb(hidden_states.unsqueeze(0), position_ids.unsqueeze(0))
+        else:
+            position_embeddings = self.rotary_emb(hidden_states, position_ids)
         for layer in self.layers:
             hidden_states = layer(
                 hidden_states, position_embeddings=position_embeddings, **attention_inputs,
@@ -203,7 +213,23 @@ class Qwen3ForCausalLM(nn.Module):
         past_key_values: DynamicCache | None = None,
         use_cache: bool = True,
         return_dict: bool = True,
+        logits_indices: torch.Tensor | None = None,
     ) -> Qwen3Output | tuple[torch.Tensor, DynamicCache | None]:
+        if input_ids.ndim == 1:
+            if position_ids is None or position_ids.shape != input_ids.shape:
+                raise ValueError("packed input requires one position per token")
+            if use_cache or past_key_values is not None or attention_mask is not None:
+                raise ValueError("packed input uses paged KV metadata instead of a dense cache or mask")
+            hidden_states = self.model(
+                input_ids, position_ids, attention_mask=None, past_key_values=None, is_causal=True,
+            )
+            if logits_indices is not None:
+                hidden_states = hidden_states.index_select(0, logits_indices)
+            logits = self.lm_head(hidden_states)
+            return Qwen3Output(logits, None) if return_dict else (logits, None)
+        if logits_indices is not None:
+            raise ValueError("flat logits indices require packed input")
+
         cache = past_key_values
         if use_cache and cache is None:
             cache = DynamicCache()

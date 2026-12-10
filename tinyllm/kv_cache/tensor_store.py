@@ -126,12 +126,12 @@ class PagedKVTensorStore:
 
     def device_append_slots(
         self, tables: Sequence[BlockTable], old_lengths: Sequence[int],
-        query_lengths: Sequence[int],
+        query_lengths: Sequence[int], *, packed: bool = False,
     ) -> Any:
-        """Map each valid token to a writable physical slot, padding rows with -1."""
+        """Map query tokens to writable slots in packed or padded order."""
         if not tables or len(tables) != len(old_lengths) or len(tables) != len(query_lengths):
             raise ValueError("KV append metadata must match the batch size")
-        width = max(query_lengths)
+        width = 0 if packed else max(query_lengths)
         rows = []
         for table, start, length in zip(tables, old_lengths, query_lengths):
             if start < 0 or length < 0 or start + length > table.token_count:
@@ -146,8 +146,11 @@ class PagedKVTensorStore:
                 first_slot = block_id * self.block_size + offset
                 slots.extend(range(first_slot, first_slot + count))
                 position += count
-            slots.extend([-1] * (width - length))
-            rows.append(slots)
+            if packed:
+                rows.extend(slots)
+            else:
+                slots.extend([-1] * (width - length))
+                rows.append(slots)
         return self.torch.tensor(rows, dtype=self.torch.int64, device=self.device)
 
     def write_layer(self, table: BlockTable, layer_idx: int, start: int,

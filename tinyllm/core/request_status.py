@@ -4,6 +4,7 @@ from enum import Enum
 
 class RequestStatus(str, Enum):
     WAITING = "waiting"
+    PREEMPTED = "preempted"
     RUNNING = "running"
     FINISHED = "finished"
     FAILED = "failed"

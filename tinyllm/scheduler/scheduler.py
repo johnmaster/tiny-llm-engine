@@ -1,8 +1,11 @@
-"""Continuous batching with KV-aware admission and token-budgeted prefill."""
+"""Continuous batching over request token ranges with KV-aware admission."""
 from __future__ import annotations
 
+import logging
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from itertools import count, islice
 from threading import Lock, RLock
 from typing import Any
@@ -11,12 +14,21 @@ from ..config import EngineConfig
 from ..core import Request, RequestStatus
 from ..kv_cache import ExactPrefixCache, KVBatchCapacityError
 from ..model_executor.interfaces import (
-    BackendBatchOutOfMemory, BackendFatalError, ModelBackend, RequestBatchError, is_eos_token,
+    BatchInput, BackendBatchOutOfMemory, BackendFatalError, ModelBackend, RequestBatchError, is_eos_token,
 )
 
 
 _PREFILL_SUCCESSES_BEFORE_GROWTH = 3
-_MAX_WAITING_HEAD_BYPASSES = 2
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _PlannedRow:
+    computed_tokens: int
+    total_tokens: int
+    chunk_limit: int
+    token_budget: int
+    count: int
 
 
 class Scheduler:
@@ -28,18 +40,20 @@ class Scheduler:
         self._next_arrival_order = count()
         self._waiting: deque[Request] = deque()
         self._running: list[Request] = []
-        self._kv_blocked: dict[str, tuple[int, str]] = {}
         self._preemption_count = 0
         self._replay_count = 0
-        self._kv_blocked_events = 0
         self._lock = RLock()
         # Serialize the full scheduler step, including calls into the backend.
         # _lock only protects scheduler state and is deliberately released
         # around model execution.
         self._step_lock = Lock()
+        self._planner = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="tinyllm-planner")
+            if self.config.async_scheduling else None
+        )
+        self._next_running_plan: dict[str, _PlannedRow] = {}
         self._closed = False
         self._backend_error: str | None = None
-        self._prefill_rotation = 0
         manager = getattr(getattr(backend, "kv_cache", None), "manager", None)
         self._kv_manager = manager
         watermark = self.config.kv_admission_watermark_blocks
@@ -53,8 +67,8 @@ class Scheduler:
             if self.config.enable_prefix_caching and manager is not None else None
         )
 
-    def add_request(self, prompt: str, max_tokens: int = 32) -> Request:
-        """Validate and tokenize a prompt, then enqueue its request in submission order.
+    def add_request(self, prompt: str, max_tokens: int = 32, *, priority: int = 0) -> Request:
+        """Validate and tokenize a prompt, then enqueue it under the scheduling policy.
 
         Tokenization and prefix hashing happen outside the state lock. The
         scheduler checks again for shutdown before publishing the new request.
@@ -63,6 +77,10 @@ class Scheduler:
             raise TypeError("prompt must be a string")
         if max_tokens < 1:
             raise ValueError("max_tokens must be at least 1")
+        if not isinstance(priority, int):
+            raise TypeError("priority must be an integer")
+        if priority != 0 and self.config.scheduling_policy != "priority":
+            raise ValueError("nonzero priority requires the priority scheduling policy")
         with self._lock:
             self._check_open()
         prompt_tokens = tuple(self.backend.encode(prompt))
@@ -70,7 +88,7 @@ class Scheduler:
             raise ValueError("prompt must tokenize to at least one token")
         if len(prompt_tokens) + max_tokens > self.config.max_model_len:
             raise ValueError("prompt plus max_tokens exceeds max_model_len")
-        req = Request(prompt, max_tokens, prompt_tokens=prompt_tokens)
+        req = Request(prompt, max_tokens, prompt_tokens=prompt_tokens, priority=priority)
         if self._kv_manager is not None and self._max_request_blocks(req) > self._kv_manager.num_blocks:
             raise ValueError("request exceeds the total KV block pool capacity")
         if self.prefix_cache is not None:
@@ -78,8 +96,29 @@ class Scheduler:
         with self._lock:
             self._check_open()
             req._arrival_order = next(self._next_arrival_order)
-            self._waiting.append(req)
+            self._enqueue_waiting(req)
         return req
+
+    @staticmethod
+    def _priority_key(req: Request) -> tuple[int, int]:
+        return req.priority, req._arrival_order
+
+    def _enqueue_waiting(self, req: Request) -> None:
+        """Insert a new, deferred, or preempted request under the state lock."""
+        if self.config.scheduling_policy == "priority":
+            key = self._priority_key(req)
+            index = next((i for i, waiting in enumerate(self._waiting)
+                          if self._priority_key(waiting) > key), len(self._waiting))
+            self._waiting.insert(index, req)
+        elif req.status == RequestStatus.PREEMPTED:
+            self._waiting.appendleft(req)
+        elif not self._waiting or self._waiting[-1]._arrival_order < req._arrival_order:
+            self._waiting.append(req)
+        else:
+            index = next((i for i, waiting in enumerate(self._waiting)
+                          if waiting.status == RequestStatus.WAITING and waiting._arrival_order > req._arrival_order),
+                         len(self._waiting))
+            self._waiting.insert(index, req)
 
     def _check_open(self) -> None:
         """Raise the reason submissions are closed. Call with the state lock held."""
@@ -113,11 +152,14 @@ class Scheduler:
         # Engine shutdown joins its worker first; this also waits for any
         # externally-invoked scheduler.step() before releasing active KV pages.
         with self._step_lock:
+            if self._planner is not None:
+                self._planner.shutdown()
+                self._planner = None
+            self._next_running_plan.clear()
             with self._lock:
                 pending = list(self._waiting) + list(self._running)
                 self._waiting.clear()
                 self._running.clear()
-                self._kv_blocked.clear()
                 for req in pending:
                     self._cancel_request(req, "engine shutdown")
 
@@ -127,132 +169,135 @@ class Scheduler:
             self._step_once()
 
     def _step_once(self) -> None:
-        """Admit work, run decode before prefill, then reconcile the request queues.
-
-        Hold the state lock while choosing work and applying queue changes.
-        Release it around backend calls so submissions and cancellations can
-        continue. The step lock remains held for the entire iteration.
-        """
+        """Plan a token batch, execute it, then reconcile the request queues."""
         with self._lock:
             if self._closed and not self._running:
                 return
-            cancelled = [r for r in self._running if r.status == RequestStatus.CANCELLED]
-            for req in cancelled:
-                self._cancel_request(req, req.error)
+            for req in self._running:
+                if req.status == RequestStatus.CANCELLED:
+                    self._cancel_request(req, req.error)
             self._running = [r for r in self._running if r.status == RequestStatus.RUNNING]
-            self._update_kv_blocked()
-            if not self._closed and not self._kv_blocked:
-                self._admit_waiting()
-            decoding = [
-                r for r in self._running
-                if r.status == RequestStatus.RUNNING
-                and r.request_id not in self._kv_blocked
-                and r.state is not None
-                and r.prefill_cursor >= len(r._prefill_tokens)
-                and r.output_tokens
-            ]
-            prefilling = [
-                r for r in self._running
-                if r.status == RequestStatus.RUNNING
-                and r.request_id not in self._kv_blocked
-                and r.prefill_cursor < len(r._prefill_tokens)
-            ]
+
+            scheduled, remaining_tokens, reserved, preempted = self._schedule_running()
+            resuming: set[str] = set()
+            if remaining_tokens and not preempted and not self._closed and len(self._running) < self.max_num_seqs:
+                resuming = self._admit_waiting(scheduled, remaining_tokens, reserved)
+            requests = [req for req in self._running if req.request_id in scheduled]
 
         deferred: list[Request] = []
-        requeued: list[Request] = []
-        # Decode receives priority so long prompts cannot pause active output.
-        self._run_batch(decoding, self._decode_batch, self._apply_decode, deferred, preempted=requeued)
-
-        if self._backend_error is None:
-            remaining_tokens = max(0, self.config.max_num_batched_tokens - len(decoding))
-            chunks = self._select_prefill_chunks(prefilling, remaining_tokens)
-            if chunks:
-                metadata = {req.request_id: (chunk, final) for req, chunk, final in chunks}
-
-                def prefill(batch: list[Request]) -> list[tuple[int | None, object]]:
-                    """Build backend arguments for the selected rows of this prefill attempt."""
-                    return self.backend.prefill_chunk(
-                        [metadata[req.request_id][0] for req in batch],
-                        [req.state for req in batch],
-                        [req.prefix_match for req in batch],
-                        [metadata[req.request_id][1] for req in batch],
-                        prefill_backend=self.config.prefill_backend,
-                    )
-
-                def apply_prefill(req: Request, output: tuple[int | None, object]) -> None:
-                    """Apply one result using the chunk length from the successful attempt."""
-                    self._apply_prefill(req, len(metadata[req.request_id][0]), output)
-
-                def shrink_prefill(req: Request) -> bool:
-                    """Halve this request's chunk after OOM, if at least one token can remain."""
-                    chunk, _ = metadata[req.request_id]
-                    limit = len(chunk) // 2
-                    if limit == 0:
-                        return False
-                    req._prefill_chunk_limit = limit
-                    req._prefill_full_chunk_streak = 0
-                    metadata[req.request_id] = (chunk[:limit], False)
-                    return True
-
-                self._run_batch(
-                    [item[0] for item in chunks], prefill, apply_prefill, deferred,
-                    shrink_prefill=shrink_prefill,
-                )
+        self._run_batch(requests, scheduled, deferred)
 
         with self._lock:
-            # Defer queue insertion until the current decode and prefill attempts end.
-            deferred_ids = {req.request_id for req in deferred}
-            for req in self._running:
-                if req.request_id not in deferred_ids or req.status != RequestStatus.RUNNING or self._closed:
+            deferred_resumes: list[Request] = []
+            for req in deferred:
+                if req.status != RequestStatus.RUNNING or self._closed:
                     continue
-                if self._reset_for_requeue(req):
-                    requeued.append(req)
+                status = RequestStatus.PREEMPTED if req.request_id in resuming else RequestStatus.WAITING
+                if not self._reset_for_requeue(req, status):
+                    continue
+                if status == RequestStatus.PREEMPTED:
+                    deferred_resumes.append(req)
+                else:
+                    self._enqueue_waiting(req)
+            # FCFS prepends resumed requests. Restore their original order at the head.
+            for req in reversed(deferred_resumes):
+                self._enqueue_waiting(req)
             for req in self._running:
                 if req.status == RequestStatus.CANCELLED and not req.ready.is_set():
                     self._cancel_request(req, req.error)
             self._running = [r for r in self._running if r.status == RequestStatus.RUNNING]
-            self._update_kv_blocked()
-            if self._kv_blocked:
-                self._preempt_newest(requeued)
-            if requeued:
-                self._waiting.extend(requeued)
-                self._waiting = deque(sorted(self._waiting, key=lambda req: req._arrival_order))
 
-    def _preempt_newest(self, requeued: list[Request]) -> bool:
-        """Preempt the newest active request with KV blocks under the state lock.
-
-        If none hold blocks, preempt the newest active request. Release its KV
-        and stage it for requeue if cleanup succeeds. Return whether a victim
-        was found, even if cleanup failed.
-        """
-        victim = max(
-            (req for req in self._running if req.status == RequestStatus.RUNNING),
-            key=lambda req: (self._allocated_blocks(req) > 0, req._arrival_order),
-            default=None,
-        )
-        if victim is None:
-            return False
-        self._running.remove(victim)
-        self._preemption_count += 1
-        self._kv_blocked.pop(victim.request_id, None)
-        if self._reset_for_requeue(victim):
-            requeued.append(victim)
-        return True
-
-    def _make_decode_room(self, error: KVBatchCapacityError, requeued: list[Request]) -> bool:
-        """Try preempting a request before retrying a decode reservation.
-
-        The return value indicates whether to retry the reservation. The next
-        backend attempt determines whether the remaining rows fit.
-        """
+    def _schedule_running(self) -> tuple[dict[str, int], int, int, bool]:
+        """Plan running requests in queue order and free pages before execution."""
         manager = self._kv_manager
-        required = error.required_blocks
-        if manager is None or required is None:
-            return False
-        with self._lock:
-            return self._preempt_newest(requeued)
+        next_plan = self._next_running_plan
+        self._next_running_plan = {}
+        scheduled: dict[str, int] = {}
+        token_budget = self.config.max_num_batched_tokens
+        reserved = 0
+        preempted = False
+        index = 0
+        while index < len(self._running) and token_budget:
+            req = self._running[index]
+            row = next_plan.get(req.request_id)
+            if (
+                row is not None
+                and row.computed_tokens == req.num_computed_tokens
+                and row.total_tokens == req.num_tokens
+                and row.chunk_limit == self._chunk_limit(req)
+                and row.token_budget == token_budget
+            ):
+                count = row.count
+            else:
+                count = self._num_tokens_to_schedule(req, req.num_computed_tokens, token_budget)
+            if not count:
+                index += 1
+                continue
+            try:
+                blocks = self._append_blocks(req, count)
+            except ValueError as exc:
+                del self._running[index]
+                self._fail_requests([req], exc)
+                continue
+            if manager is not None and reserved + blocks > manager.free_blocks:
+                victim_index = len(self._running) - 1
+                if self.config.scheduling_policy == "priority":
+                    victim_index = max(range(len(self._running)), key=lambda i: self._priority_key(self._running[i]))
+                victim = self._running.pop(victim_index)
+                # A priority victim may already be in this round's plan.
+                token_budget += scheduled.pop(victim.request_id, 0)
+                self._preemption_count += 1
+                preempted = True
+                if self._reset_for_requeue(victim, RequestStatus.PREEMPTED):
+                    self._enqueue_waiting(victim)
+                if victim is req:
+                    break
+                if victim_index < index:
+                    index -= 1
+                # A victim may have been an owner of a shared partial tail.
+                reserved = sum(self._append_blocks(row, scheduled[row.request_id])
+                               for row in self._running[:index] if row.request_id in scheduled)
+                continue
+            scheduled[req.request_id] = count
+            token_budget -= count
+            reserved += blocks
+            index += 1
+        return scheduled, token_budget, reserved, preempted
 
-    def _reset_for_requeue(self, req: Request) -> bool:
+    def _plan_next_running(self, scheduled: dict[str, int]) -> dict[str, _PlannedRow]:
+        """Project next-round token quotas while the current batch is executing."""
+        plan: dict[str, _PlannedRow] = {}
+        budget = self.config.max_num_batched_tokens
+        with self._lock:
+            for req in self._running:
+                if not budget:
+                    break
+                if req.status != RequestStatus.RUNNING:
+                    continue
+                total = req.num_tokens
+                current_count = scheduled.get(req.request_id, 0)
+                computed = req.num_computed_tokens + current_count
+                if current_count and computed == total:
+                    if len(req.output_tokens) + 1 >= req.max_tokens:
+                        continue
+                    # The sampled ID arrives after execution. Its slot is known now.
+                    total += 1
+                limit = self._chunk_limit(req)
+                count = min(total - computed, limit, budget)
+                plan[req.request_id] = _PlannedRow(computed, total, limit, budget, count)
+                budget -= count
+        return plan
+
+    def _append_blocks(self, req: Request, count: int) -> int:
+        manager = self._kv_manager
+        if manager is None:
+            return 0
+        table = getattr(req.state, "block_table", None)
+        if table is None and req.prefix_match is not None:
+            table = req.prefix_match.block_table
+        return manager.blocks_required_for_append(table, count)
+
+    def _reset_for_requeue(self, req: Request, status: RequestStatus) -> bool:
         """Release KV and reset admission and prefill progress for a waiting request.
 
         Keep emitted tokens so a preempted decode can rebuild its context.
@@ -263,68 +308,43 @@ class Scheduler:
         except Exception as exc:
             self._fail_requests([req], exc)
             return False
-        if req.output_tokens:
-            # The last sampled token is still the input to the next decode step.
-            req._replay_tokens = (*req.prompt_tokens, *req.output_tokens[:-1])
-        req.prefill_cursor = 0
+        req.num_computed_tokens = 0
         req.prefix_cached_tokens = 0
-        req._admission_bypasses = 0
         req._prefill_chunk_limit = None
         req._prefill_full_chunk_streak = 0
-        req.status = RequestStatus.WAITING
+        req.status = status
         return True
-
-    def _update_kv_blocked(self) -> None:
-        """Refresh pending KV waits under the state lock.
-
-        Drop inactive requests and unblock rows whose next reservation fits
-        the current pool.
-        """
-        manager = self._kv_manager
-        if not self._kv_blocked or manager is None:
-            return
-        active = {req.request_id for req in self._running}
-        self._kv_blocked = {
-            request_id: blocked for request_id, blocked in self._kv_blocked.items()
-            if request_id in active
-        }
-        free = manager.free_blocks
-        self._kv_blocked = {
-            request_id: blocked for request_id, blocked in self._kv_blocked.items()
-            if blocked[0] > free
-        }
-
-    def _decode_batch(self, batch: list[Request]) -> list[tuple[int, object, bool]]:
-        """Feed each request's last emitted token and current KV state to decode."""
-        return self.backend.decode_step(
-            [req.output_tokens[-1] for req in batch], [req.state for req in batch],
-        )
 
     def _run_batch(
         self,
         requests: list[Request],
-        execute: Callable[[list[Request]], Sequence[Any]],
-        apply: Callable[[Request, Any], None],
+        scheduled: dict[str, int],
         deferred: list[Request],
-        *,
-        shrink_prefill: Callable[[Request], bool] | None = None,
-        preempted: list[Request] | None = None,
     ) -> None:
-        """Execute a batch and apply successful outputs one row at a time.
-
-        Retry healthy rows after a row error. On decode KV pressure, try to
-        reclaim or preempt before falling back to smaller batches. Single-row
-        capacity errors can defer an unstarted request or block an active
-        request. A single-row prefill OOM can also shrink its chunk. Apply
-        results under the state lock and stop scheduling on a fatal backend error.
-        """
+        """Execute the plan, retry smaller batches on recoverable errors, and apply results."""
         pending = [requests]
+        planner = self._planner
         while pending:
             batch = [req for req in pending.pop() if req.status == RequestStatus.RUNNING]
             if not batch:
                 continue
+            inputs = [self._batch_input(req, scheduled[req.request_id]) for req in batch]
             try:
-                outputs = execute(batch)
+                if planner is None:
+                    outputs = self.backend.execute_batch(inputs, prefill_backend=self.config.prefill_backend)
+                else:
+                    future = planner.submit(self._plan_next_running, scheduled)
+                    planner = None
+                    try:
+                        outputs = self.backend.execute_batch(inputs, prefill_backend=self.config.prefill_backend)
+                    finally:
+                        # Do not apply results or revise the schedule until the planner is done reading it.
+                        try:
+                            plan = future.result()
+                        except Exception:
+                            logger.exception("Could not plan next-round tokens")
+                            plan = {}
+                    self._next_running_plan = plan
             except RequestBatchError as exc:
                 if not 0 <= exc.row < len(batch):
                     self._stop_backend(BackendFatalError("backend reported an invalid batch row"))
@@ -333,28 +353,25 @@ class Scheduler:
                 pending.append(batch[:exc.row] + batch[exc.row + 1:])
             except (KVBatchCapacityError, BackendBatchOutOfMemory) as exc:
                 # Both errors guarantee that this attempt left input KV state reusable.
-                if (
-                    isinstance(exc, KVBatchCapacityError)
-                    and preempted is not None
-                    and self._make_decode_room(exc, preempted)
-                ):
-                    pending.append(batch)
-                elif len(batch) > 1:
+                if len(batch) > 1:
                     mid = len(batch) // 2
                     pending.extend((batch[mid:], batch[:mid]))
                 elif isinstance(exc, KVBatchCapacityError):
                     req = batch[0]
                     if req.state is None:
-                        deferred.extend(batch)
-                    elif self._kv_manager is not None and exc.required_blocks is not None:
-                        with self._lock:
-                            if req.status == RequestStatus.RUNNING:
-                                if req.request_id not in self._kv_blocked:
-                                    self._kv_blocked_events += 1
-                                self._kv_blocked[req.request_id] = (exc.required_blocks, str(exc))
-                    else:
-                        self._fail_requests(batch, exc)
-                elif shrink_prefill is not None and shrink_prefill(batch[0]):
+                        deferred.append(req)
+                    elif req.status == RequestStatus.RUNNING:
+                        # If the pool changed after planning, the next step will
+                        # budget this row again. Unknown backend costs are errors.
+                        if (exc.required_blocks is None or self._kv_manager is None
+                                or exc.required_blocks != self._append_blocks(req, len(inputs[0].tokens))):
+                            self._fail_requests(batch, exc)
+                elif len(inputs[0].tokens) > 1:
+                    req = batch[0]
+                    limit = len(inputs[0].tokens) // 2
+                    req._prefill_chunk_limit = limit
+                    req._prefill_full_chunk_streak = 0
+                    scheduled[req.request_id] = limit
                     pending.append(batch)
                 else:
                     self._fail_requests(batch, exc)
@@ -367,51 +384,60 @@ class Scheduler:
                 if not isinstance(outputs, Sequence) or len(outputs) != len(batch):
                     self._stop_backend(BackendFatalError("backend returned the wrong batch size"))
                     return
-                for req, output in zip(batch, outputs):
+                for req, row, output in zip(batch, inputs, outputs):
                     with self._lock:
                         try:
-                            apply(req, output)
+                            self._apply_output(req, row, output)
                         except Exception as exc:
                             self._fail_requests([req], exc)
 
-    def _apply_decode(self, req: Request, output: tuple[int, object, bool]) -> None:
-        """Apply one decode result under the state lock and handle cancellation or completion."""
+    @staticmethod
+    def _batch_input(req: Request, count: int) -> BatchInput:
+        start = req.num_computed_tokens
+        end = start + count
+        sample = end == req.num_tokens
+        decode = sample and count == 1 and bool(req.output_tokens) and req.state is not None
+        return BatchInput(req.token_slice(start, end), req.state, req.prefix_match, sample, decode)
+
+    def _apply_output(
+        self, req: Request, row: BatchInput, output: tuple[int | None, object, bool],
+    ) -> None:
+        """Commit the computed range and append any sampled token."""
         token, state, backend_done = output
-        req.state = state
-        if req.status == RequestStatus.CANCELLED:
-            self._release_request_state(req)
-            req.ready.set()
-        else:
-            req.output_tokens.append(token)
-            if backend_done or self._done(req):
-                self._finish(req)
-
-    def _apply_prefill(self, req: Request, chunk_size: int, output: tuple[int | None, object]) -> None:
-        """Advance one request's prefill cursor and adopt its KV state under the state lock.
-
-        A returned token starts decode or finishes the request. Replay chunks
-        rebuild KV while preserving the tokens that were already emitted.
-        """
-        token, state = output
-        if req._replay_tokens is not None and req.prefill_cursor == req.prefix_cached_tokens:
+        previous = req.num_computed_tokens
+        count = len(row.tokens)
+        if req.state is None and req.output_tokens:
             self._replay_count += 1
         req.state = state
-        req.prefill_cursor += chunk_size
-        req.prefill_chunks += 1
+        req.num_computed_tokens += count
+        req.prefill_chunks += int(not row.decode)
         req.prefix_match = None
         if req.status == RequestStatus.CANCELLED:
             self._release_request_state(req)
             req.ready.set()
-        elif token is None:
-            if req._replay_tokens is not None and req.prefill_cursor >= len(req._replay_tokens):
-                req._replay_tokens = None
-            self._recover_prefill_chunk_limit(req, chunk_size)
-        else:
-            if self.prefix_cache is not None:
-                self.prefix_cache.insert_hashes(req._prefix_hashes, state.block_table)
+            return
+        if (token is not None) != row.sample:
+            raise ValueError("backend sampling result does not match the scheduled token range")
+
+        self._cache_computed_blocks(req, previous)
+        if token is not None:
             req.output_tokens.append(token)
-            if self._done(req):
+            if backend_done or self._done(req):
                 self._finish(req)
+        else:
+            self._recover_prefill_chunk_limit(req, count)
+
+    def _cache_computed_blocks(self, req: Request, previous: int) -> None:
+        cache = self.prefix_cache
+        if cache is None:
+            return
+        full_blocks = min(req.num_computed_tokens // cache.block_size, cache.max_cached_blocks)
+        if full_blocks <= previous // cache.block_size:
+            return
+        if full_blocks > len(req._prefix_hashes):
+            tokens = req.token_slice(0, full_blocks * cache.block_size)
+            req._prefix_hashes = tuple(cache.block_hashes(tokens, previous_hashes=req._prefix_hashes))
+        cache.insert_hashes(req._prefix_hashes, req.state.block_table)
 
     def _recover_prefill_chunk_limit(self, req: Request, chunk_size: int) -> None:
         """Raise an OOM-reduced chunk limit after consecutive full-size successes."""
@@ -445,141 +471,98 @@ class Scheduler:
         # Prefill produces the first output token, and the last output never enters KV.
         return self._blocks_for_tokens(len(req.prompt_tokens) + req.max_tokens - 1)
 
-    def _admission_blocks(self, req: Request) -> int:
-        """Budget KV for the prompt or replay before deducting prefix hits."""
-        # A resumed request also needs room to consume its last sampled token.
-        return self._blocks_for_tokens(len(req._prefill_tokens) + int(req._replay_tokens is not None))
-
     def _blocks_for_tokens(self, tokens: int) -> int:
         """Round a token count up to whole blocks using the saved KV manager."""
         block_size = self._kv_manager.block_size
         return (tokens + block_size - 1) // block_size
 
-    @staticmethod
-    def _allocated_blocks(req: Request) -> int:
-        """Count blocks in the request's KV state or retained prefix match."""
-        table = getattr(req.state, "block_table", None)
-        if table is None and req.prefix_match is not None:
-            table = req.prefix_match.block_table
-        return table.num_blocks if table is not None else 0
-
-    def _admit_waiting(self) -> None:
-        """Move fitting requests into the running queue under the state lock.
-
-        Account for unfinished prefill and the concurrent admission watermark.
-        Prefer the queue head and limit both lookahead and bypasses.
-        """
-        reserved = 0
-        if self._kv_manager is not None:
-            for req in self._running:
-                if req.prefill_cursor >= len(req._prefill_tokens):
-                    continue
-                reserved += self._admission_blocks(req) - self._allocated_blocks(req)
-
-        scan_limit = self.config.admission_scan_limit
-        while self._waiting and len(self._running) < self.max_num_seqs:
-            head = self._waiting[0]
-            limit = 1 if head._admission_bypasses >= _MAX_WAITING_HEAD_BYPASSES else scan_limit
+    def _admit_waiting(self, scheduled: dict[str, int], token_budget: int, reserved: int) -> set[str]:
+        """Admit requests in policy order and return the IDs admitted for replay."""
+        # Keep the underlying arrival order for requests left waiting after this step.
+        admission_order = iter(self._cache_aware_waiting_order())
+        resuming: set[str] = set()
+        while token_budget and self._waiting and len(self._running) < self.max_num_seqs:
+            req = next(admission_order, self._waiting[0])
             watermark = self._kv_admission_watermark_blocks if self._running else 0
-            candidate = self._find_admission(reserved + watermark, limit)
-            if candidate is None:
-                break
-            index, blocks = candidate
-            req = self._waiting[index]
-            del self._waiting[index]
-            # Removing a later entry must not extend this head's lookahead window.
-            scan_limit = scan_limit - 1 if index else self.config.admission_scan_limit
-            if blocks is None:
-                continue
-            if index:
-                head._admission_bypasses += 1
-            req.status = RequestStatus.RUNNING
-            self._running.append(req)
-            reserved += blocks
-
-    def _find_admission(self, reserved: int, limit: int) -> tuple[int, int | None] | None:
-        """Scan the queue window and return an index and its additional KV budget.
-
-        Use a cheap capacity bound before checking prefix hits.
-        An index paired with None identifies a failed request to remove. A
-        bare None means the scan found no candidate.
-        """
-        manager = self._kv_manager
-        budget = 0
-        if manager is not None:
-            capacity = (
-                manager.free_or_cached_blocks if self.prefix_cache is not None else manager.free_blocks
-            )
-            budget = capacity - reserved
-        for index, req in enumerate(islice(self._waiting, limit)):
-            blocks = self._admission_blocks(req) if manager is not None else 0
-            if blocks > budget:
-                continue
             try:
-                additional_blocks = self._reserve_request(req, reserved, blocks)
+                allocation = self._reserve_request(req, reserved + watermark, token_budget)
             except Exception as exc:
                 req.status = RequestStatus.FAILED
                 req.error = str(exc)
                 req.ready.set()
-                return index, None
-            if additional_blocks is not None:
-                return index, additional_blocks
-        return None
+                self._waiting.remove(req)
+                continue
+            if allocation is None:
+                break
+            self._waiting.remove(req)
+            count, blocks = allocation
+            if req.status == RequestStatus.PREEMPTED:
+                resuming.add(req.request_id)
+            req.status = RequestStatus.RUNNING
+            self._running.append(req)
+            reserved += blocks
+            scheduled[req.request_id] = count
+            token_budget -= count
+        return resuming
 
-    def _reserve_request(self, req: Request, reserved: int, blocks: int) -> int | None:
-        """Confirm that a request fits and retain its matched prefix pages.
+    def _cache_aware_waiting_order(self) -> list[Request]:
+        """Prefer prefix hits in the waiting window for this scheduling step."""
+        window = self.config.cache_aware_admission_window
+        cache = self.prefix_cache
+        if self.config.scheduling_policy != "fcfs" or window < 2 or len(self._waiting) < 2 or cache is None:
+            return []
+        manager = cache.manager
+        if manager.used_blocks / manager.num_blocks < self.config.cache_aware_admission_threshold:
+            return []
 
-        Return the number of additional blocks to count against the current
-        admission budget, or None if the request cannot fit.
-        """
+        hits: list[Request] = []
+        misses: list[Request] = []
+        for req in islice(self._waiting, window):
+            if req.status != RequestStatus.WAITING or req.num_computed_tokens:
+                break
+            if cache.lookup_hashes(req._prefix_hashes, prompt_length=req.num_tokens):
+                hits.append(req)
+            else:
+                misses.append(req)
+        return hits + misses
+
+    def _reserve_request(self, req: Request, reserved: int, token_budget: int) -> tuple[int, int] | None:
+        """Check capacity, claim prefix hits, and budget new blocks for this step."""
         manager = self._kv_manager
         if manager is None:
-            return 0
-        cache = self.prefix_cache
-        if cache is None:
-            return blocks if reserved + blocks <= manager.free_blocks else None
+            return self._num_tokens_to_schedule(req, 0, token_budget), 0
 
-        matched = cache.lookup_hashes(req._prefix_hashes, prompt_length=len(req._prefill_tokens))
-        blocks -= len(matched)
-        match = cache.retain_match(matched, required_free_blocks=reserved + blocks)
+        cache = self.prefix_cache
+        if self.config.scheduler_reserve_full_isl:
+            capacity = manager.free_or_cached_blocks if cache is not None else manager.free_blocks
+            if reserved + self._blocks_for_tokens(req.num_tokens) > capacity:
+                return None
+        matched = [] if cache is None else cache.lookup_hashes(req._prefix_hashes, prompt_length=req.num_tokens)
+        matched_tokens = len(matched) * manager.block_size
+        count = self._num_tokens_to_schedule(req, matched_tokens, token_budget)
+        blocks = self._blocks_for_tokens(count)
+        # The full-input check gates admission. It does not reserve future chunks.
+        required = reserved + (
+            self._blocks_for_tokens(req.num_tokens) - len(matched)
+            if self.config.scheduler_reserve_full_isl else blocks
+        )
+        if cache is None:
+            return (count, blocks) if required <= manager.free_blocks else None
+
+        match = cache.retain_match(matched, required_free_blocks=required)
         if match is None:
             return None
         # A match owns its pages until the first prefill chunk consumes it.
         req.prefix_match = match
         req.prefix_cached_tokens = match.matched_tokens
-        req.prefill_cursor = match.matched_tokens
-        return blocks
+        req.num_computed_tokens = match.matched_tokens
+        return count, blocks
 
-    def _select_prefill_chunks(
-        self, requests: list[Request], token_budget: int
-    ) -> list[tuple[Request, list[int], bool]]:
-        """Choose prefill chunks in rotating order within the remaining token budget.
+    def _num_tokens_to_schedule(self, req: Request, computed_tokens: int, token_budget: int) -> int:
+        return min(req.num_tokens - computed_tokens, self._chunk_limit(req), token_budget)
 
-        Each result carries the tokens to process and whether the backend
-        should return the first generated token after processing them.
-        """
-        requests = [r for r in requests
-                    if r.status == RequestStatus.RUNNING and r.prefill_cursor < len(r._prefill_tokens)]
-        if not requests or token_budget <= 0:
-            return []
-        start = self._prefill_rotation % len(requests)
-        ordered = requests[start:] + requests[:start]
-        selected: list[tuple[Request, list[int], bool]] = []
-        remaining = token_budget
-        for req in ordered:
-            prefill_tokens = req._prefill_tokens
-            pending = len(prefill_tokens) - req.prefill_cursor
-            chunk_limit = req._prefill_chunk_limit or self.config.prefill_chunk_size
-            count = min(chunk_limit, pending, remaining)
-            if count <= 0:
-                break
-            end = req.prefill_cursor + count
-            selected.append((req, list(prefill_tokens[req.prefill_cursor:end]),
-                             end == len(prefill_tokens) and req._replay_tokens is None))
-            remaining -= count
-        if selected:
-            self._prefill_rotation = (start + 1) % len(requests)
-        return selected
+    def _chunk_limit(self, req: Request) -> int:
+        return req._prefill_chunk_limit or self.config.prefill_chunk_size
 
     def _done(self, req: Request) -> bool:
         """Check whether the request reached its output limit or emitted EOS."""
@@ -607,12 +590,11 @@ class Scheduler:
             self._kv_manager.release(table)
 
     def _release_request_state(self, req: Request) -> None:
-        """Clear replay and release both the request state and any separate prefix match.
+        """Release the request state and any separate prefix match.
 
         A prefix table shared with the current state is released through that
         state. If backend cleanup fails, try the saved manager and report errors.
         """
-        req._replay_tokens = None
         state_table = getattr(req.state, "block_table", None)
         match_table = getattr(req.prefix_match, "block_table", None)
         errors: list[Exception] = []
@@ -688,7 +670,7 @@ class Scheduler:
         with self._lock:
             if req.status in (RequestStatus.FINISHED, RequestStatus.FAILED, RequestStatus.CANCELLED):
                 return
-            if req.status == RequestStatus.WAITING:
+            if req.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
                 try:
                     self._waiting.remove(req)
                 except ValueError:
@@ -698,7 +680,7 @@ class Scheduler:
             req.status = RequestStatus.CANCELLED
 
     def clear_prefix_cache(self) -> None:
-        """Wait for the current step and drop the prefix cache's KV references."""
+        """Wait for the current step and clear the prefix cache index."""
         with self._step_lock:
             if self.prefix_cache is not None:
                 self.prefix_cache.clear()
@@ -709,10 +691,8 @@ class Scheduler:
             stats = {
                 "waiting": len(self._waiting),
                 "running": len(self._running),
-                "kv_blocked": len(self._kv_blocked),
                 "preemption_count": self._preemption_count,
                 "replay_count": self._replay_count,
-                "kv_blocked_events": self._kv_blocked_events,
                 "max_num_seqs": self.max_num_seqs,
                 "max_model_len": self.config.max_model_len,
                 "max_num_batched_tokens": self.config.max_num_batched_tokens,

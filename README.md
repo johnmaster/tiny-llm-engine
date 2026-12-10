@@ -5,6 +5,31 @@ Prefix caching is enabled by default for backends with a paged KV cache. Use
 `--disable-prefix-caching` on the CLI or `EngineConfig(enable_prefix_caching=False)`
 in Python to turn it off.
 
+Request admission defaults to FCFS. Set `--cache-aware-admission-window N`
+to prefer requests with cached prefixes among the first `N` waiting requests.
+Reordering starts at 50% KV pool usage by default. Set
+`--cache-aware-admission-threshold 0` to apply it at any usage level.
+
+Set `--scheduling-policy priority` or `EngineConfig(scheduling_policy="priority")`
+to order waiting requests by priority, then arrival. Pass `--priority` on the CLI
+or `priority=` to `Engine.submit()` or `Engine.generate()`. Smaller numbers have
+higher priority. Under KV pressure the lowest-priority running request is
+preempted and returns to the waiting queue with its original priority. It keeps
+its generated tokens and reuses any cached prefix when rebuilding KV. With FCFS,
+the last admitted running request is preempted and returns to the queue head.
+
+By default, the scheduler plans the next step's token quotas for running requests
+while the backend executes the current batch. It validates those quotas against
+execution results before checking KV capacity and admitting waiting requests.
+Use `--no-async-scheduling` or `EngineConfig(async_scheduling=False)` to turn off
+planning ahead.
+
+The default `--prefill-backend packed` sends native Qwen3 a flat array of valid
+tokens and positions. Each request retains its own causal attention and paged KV
+history. Prefill on other model implementations uses the Hugging Face path. Select
+`--prefill-backend hf` for dense Hugging Face prefill or `triton_paged` for the
+padded Triton prefill path.
+
 `EngineConfig.max_prefix_cache_blocks` (default 256) limits the number of
 physical KV blocks indexed by the prefix cache. It previously limited the
 number of blocks for which the cache itself held a reference. The index now
@@ -17,6 +42,11 @@ KV data and can continue decoding. Later requests can lose prefix hits, includin
 hits on deeper blocks if lookup stops at a removed prefix. To avoid evictions
 caused by this index limit, set it to at least the backend's KV block pool size
 (`backend.kv_cache.manager.num_blocks` for the PyTorch backend).
+
+`EngineConfig.scheduler_reserve_full_isl` defaults to `True` and checks whether
+all currently known input tokens fit in the KV pool when admitting a request.
+Only the blocks needed for the current chunk count against the scheduling
+budget. Set it to `False` to admit a request as soon as its current chunk fits.
 
 ## Tests
 

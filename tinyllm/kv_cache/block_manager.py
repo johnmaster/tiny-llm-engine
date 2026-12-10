@@ -201,6 +201,27 @@ class PagedKVCacheManager:
             table.token_count = new_count
             return table
 
+    def _append_requirements(
+        self, table: BlockTable | None, count: int,
+    ) -> tuple[int, tuple[BlockId, int] | None]:
+        if table is None:
+            return self._blocks_for(count), None
+        extra = self._blocks_for(table.token_count + count) - table.num_blocks
+        tail_tokens = table.token_count % self.block_size
+        if tail_tokens and self._ref_counts[table.block_ids[-1]] > 1:
+            return extra, (table.block_ids[-1], tail_tokens)
+        return extra, None
+
+    def blocks_required_for_append(self, table: BlockTable | None, count: int) -> int:
+        """Count new pages, including a copy-on-write page for a shared tail."""
+        if count <= 0:
+            raise ValueError("token count must be positive")
+        with self._lock:
+            if table is not None:
+                self._validate_table(table)
+            extra, shared_tail = self._append_requirements(table, count)
+            return extra + int(shared_tail is not None)
+
     @contextmanager
     def reserve_batch(
         self, rows: Iterable[tuple[BlockTable | None, int]],
@@ -228,13 +249,10 @@ class PagedKVCacheManager:
                     originals.add(id(table))
                     blocks = list(table.block_ids)
                     old_count = table.token_count
-                tail_tokens = old_count % self.block_size
-                shared_tail = None
-                if tail_tokens and self._ref_counts[blocks[-1]] > 1:
-                    shared_tail = (blocks[-1], tail_tokens)
+                extra, shared_tail = self._append_requirements(table, count)
                 shared_tails.append(shared_tail)
                 new_count = old_count + count
-                page_counts.append(self._blocks_for(new_count) - len(blocks))
+                page_counts.append(extra)
                 working.append(BlockTable(blocks, new_count, self._owner))
             required_blocks = sum(page_counts) + sum(tail is not None for tail in shared_tails)
             try:

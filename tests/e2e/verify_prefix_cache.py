@@ -50,8 +50,8 @@ def main() -> int:
     parser.add_argument("--attention-backend", default="flash_attention_4",
                         choices=("sdpa", "flash_attention_2", "flash_attention_3",
                                  "flash_attention_4"))
-    parser.add_argument("--prefill-backend", choices=("hf", "triton_paged"),
-                        default="hf")
+    parser.add_argument("--prefill-backend", choices=("packed", "hf", "triton_paged"),
+                        default=EngineConfig.prefill_backend)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-num-seqs", type=int, default=2)

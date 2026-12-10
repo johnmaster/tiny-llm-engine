@@ -39,11 +39,14 @@ class ExactPrefixCache:
     def cached_blocks(self) -> int:
         return self.manager.cached_blocks
 
-    def block_hashes(self, token_ids: Sequence[int]) -> Iterator[bytes]:
-        """Yield cumulative hashes for the full blocks this cache can hold."""
+    def block_hashes(
+        self, token_ids: Sequence[int], *, previous_hashes: Sequence[bytes] = (),
+    ) -> Iterator[bytes]:
+        """Yield hashes for full blocks, reusing hashes for the leading blocks."""
         block_count = min(len(token_ids) // self.block_size, self.max_cached_blocks)
-        digest = b"tinyllm-prefix-v1"
-        for block_index in range(block_count):
+        yield from islice(previous_hashes, block_count)
+        digest = previous_hashes[-1] if previous_hashes else b"tinyllm-prefix-v1"
+        for block_index in range(len(previous_hashes), block_count):
             start = block_index * self.block_size
             digest = _extend_digest(digest, token_ids[start:start + self.block_size])
             yield digest

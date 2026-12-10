@@ -23,11 +23,11 @@ class LLMEngine:
         self._closed = False
         self._thread: Thread | None = None
 
-    def submit(self, prompt: str, max_tokens: int = 32) -> Request:
+    def submit(self, prompt: str, max_tokens: int = 32, *, priority: int = 0) -> Request:
         with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("cannot submit a request after engine shutdown")
-            req = self._scheduler.add_request(prompt, max_tokens)
+            req = self._scheduler.add_request(prompt, max_tokens, priority=priority)
             self.start()
             return req
 
@@ -94,8 +94,8 @@ class LLMEngine:
                 finally:
                     self._shutdown_complete.set()
 
-    def generate(self, prompt: str, max_tokens: int = 32, timeout: float = 300) -> Request:
-        req = self.submit(prompt, max_tokens)
+    def generate(self, prompt: str, max_tokens: int = 32, timeout: float = 300, *, priority: int = 0) -> Request:
+        req = self.submit(prompt, max_tokens, priority=priority)
         if not self.wait(req, timeout):
             self.cancel(req)
             raise TimeoutError(f"request {req.request_id} timed out")

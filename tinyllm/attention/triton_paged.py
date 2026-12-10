@@ -86,7 +86,7 @@ if triton is not None:
 
     @triton.jit
     def _paged_prefill_tiled_kernel(
-        q_ptr, k_ptr, v_ptr, table_ptr, old_length_ptr, query_length_ptr, out_ptr,
+        q_ptr, k_ptr, v_ptr, table_ptr, old_length_ptr, query_length_ptr, tiles_ptr, out_ptr,
         q_stride_b: tl.constexpr, q_stride_h: tl.constexpr,
         q_stride_q: tl.constexpr,
         k_stride_p: tl.constexpr, k_stride_t: tl.constexpr,
@@ -98,24 +98,36 @@ if triton is not None:
         query_width: tl.constexpr,
         query_heads: tl.constexpr, kv_heads: tl.constexpr,
         head_dim: tl.constexpr, page_size: tl.constexpr, scale: tl.constexpr,
-        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr, PACKED: tl.constexpr,
     ):
-        request = tl.program_id(0)
         query_head = tl.program_id(1)
-        query_tile = tl.program_id(2)
-        query_start = query_tile * BLOCK_M
-        query_length = tl.load(query_length_ptr + request)
+        if PACKED:
+            tile = tl.program_id(0)
+            request = tl.load(tiles_ptr + 2 * tile)
+            query_start = tl.load(tiles_ptr + 2 * tile + 1)
+            offset = tl.load(query_length_ptr + request)
+            query_length = tl.load(query_length_ptr + request + 1) - offset
+            q_base = offset * q_stride_q
+            out_base = offset * out_stride_q
+            output_width = query_length
+        else:
+            request = tl.program_id(0)
+            query_start = tl.program_id(2) * BLOCK_M
+            query_length = tl.load(query_length_ptr + request)
+            q_base = request * q_stride_b
+            out_base = request * out_stride_b
+            output_width = query_width
         query_positions = query_start + tl.arange(0, BLOCK_M)
         d = tl.arange(0, BLOCK_D)
         output_ptr = (
-            out_ptr + request * out_stride_b + query_head * out_stride_h
+            out_ptr + out_base + query_head * out_stride_h
             + query_positions[:, None] * out_stride_q + d[None, :]
         )
 
         if query_start >= query_length:
             tl.store(
                 output_ptr, 0.0,
-                (query_positions[:, None] < query_width)
+                (query_positions[:, None] < output_width)
                 & (d[None, :] < head_dim),
             )
         else:
@@ -125,7 +137,7 @@ if triton is not None:
             kv_length = old_length + query_end
             query_valid = query_positions < query_length
             q = tl.load(
-                q_ptr + request * q_stride_b + query_head * q_stride_h
+                q_ptr + q_base + query_head * q_stride_h
                 + query_positions[:, None] * q_stride_q + d[None, :],
                 query_valid[:, None] & (d[None, :] < head_dim), other=0,
             )
@@ -192,7 +204,7 @@ if triton is not None:
             result = tl.where(query_valid[:, None], result, 0.0)
             tl.store(
                 output_ptr, result,
-                (query_positions[:, None] < query_width)
+                (query_positions[:, None] < output_width)
                 & (d[None, :] < head_dim),
             )
 
@@ -277,14 +289,36 @@ def paged_prefill_attention(
     _paged_prefill_tiled_kernel[
         (batch_size, query_heads, triton.cdiv(query_width, block_m))
     ](
-        query, key_cache, value_cache, page_table, old_lengths, query_lengths, output,
+        query, key_cache, value_cache, page_table, old_lengths, query_lengths, None, output,
         query.stride(0), query.stride(1), query.stride(2),
         key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
         value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
         page_table.stride(0), page_table.stride(1),
         output.stride(0), output.stride(1), output.stride(2),
         query_width, query_heads, kv_heads, head_dim, page_size, scale,
-        block_m, block_n, triton.next_power_of_2(head_dim),
+        block_m, block_n, triton.next_power_of_2(head_dim), False,
+        num_warps=4, num_stages=2,
+    )
+    return output
+
+
+def paged_packed_attention(
+    query: Any, key_cache: Any, value_cache: Any, page_table: Any, old_lengths: Any,
+    query_start_loc: Any, tiles: Any, scale: float, *, block_m: int, block_n: int,
+) -> Any:
+    """Attend over physical KV pages with queries in [tokens, heads, features] order."""
+    _, query_heads, head_dim = query.shape
+    _, page_size, kv_heads, _ = key_cache.shape
+    output = query.new_empty(query.shape)
+    _paged_prefill_tiled_kernel[(tiles.size(0), query_heads)](
+        query, key_cache, value_cache, page_table, old_lengths, query_start_loc, tiles, output,
+        0, query.stride(1), query.stride(0),
+        key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
+        value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
+        page_table.stride(0), page_table.stride(1),
+        0, output.stride(1), output.stride(0),
+        0, query_heads, kv_heads, head_dim, page_size, scale,
+        block_m, block_n, max(16, triton.next_power_of_2(head_dim)), True,
         num_warps=4, num_stages=2,
     )
     return output

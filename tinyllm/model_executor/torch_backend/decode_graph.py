@@ -90,7 +90,7 @@ class PagedDecodeGraph:
         torch = backend.torch
         cuda = torch.cuda
         token_data = torch.zeros((3, batch_size), dtype=torch.int64, device=backend.device)
-        ids, positions, slots = token_data.unsqueeze(-1).unbind(0)
+        ids, positions, slots = token_data.unbind(0)
         slots.fill_(-1)
         page_data = torch.zeros(
             batch_size * (self.max_pages + 1), dtype=torch.int32, device=backend.device,
@@ -100,6 +100,7 @@ class PagedDecodeGraph:
         stream.wait_stream(current_stream)
         graph = cuda.CUDAGraph()
         backend._paged_context = {
+            "mode": "packed_decode",
             "cache_slots": slots,
             "page_table": page_data[batch_size:].view(batch_size, self.max_pages),
             "lengths": page_data[:batch_size],

@@ -27,6 +27,9 @@ class KVBatchTest(TestCase):
         fork = manager.fork(original)
         source = original.block_ids[0]
         rows = [(original, 2), (None, 1)]
+        self.assertEqual(manager.blocks_required_for_append(original, 2), 2)
+        self.assertEqual(manager.blocks_required_for_append(None, 1), 1)
+        self.assertEqual(manager.free_blocks, 3)
 
         with self.assertRaisesRegex(RuntimeError, "forward failed"):
             with manager.reserve_batch(rows) as staged:

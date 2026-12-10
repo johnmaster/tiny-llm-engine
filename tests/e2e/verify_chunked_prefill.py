@@ -52,8 +52,8 @@ def main() -> int:
     parser.add_argument("--max-tokens", type=int, default=8)
     parser.add_argument("--chunk-size", type=int, default=32)
     parser.add_argument("--token-budget", type=int, default=64)
-    parser.add_argument("--prefill-backend", choices=("hf", "triton_paged"),
-                        default="hf")
+    parser.add_argument("--prefill-backend", choices=("packed", "hf", "triton_paged"),
+                        default=EngineConfig.prefill_backend)
     parser.add_argument("--repetitions", type=int, default=32,
                         help="repeat the long-prompt paragraph this many times")
     parser.add_argument("--trials", type=int, default=3,

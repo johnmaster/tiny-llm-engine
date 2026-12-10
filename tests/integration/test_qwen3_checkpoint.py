@@ -18,7 +18,7 @@ except ImportError as exc:
     raise SkipTest(f"Qwen3 tests require Transformers with Qwen3 support: {exc}") from exc
 
 from tinyllm.kv_cache import KVBatchCapacityError, PrefixMatch
-from tinyllm.model_executor.interfaces import BackendBatchOutOfMemory
+from tinyllm.model_executor.interfaces import BatchInput, BackendBatchOutOfMemory
 from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 from tinyllm.model_executor.safetensors_checkpoint import SafetensorsCheckpoint
 from tinyllm.model_executor.models.qwen3 import Qwen3ForCausalLM, load_qwen3
@@ -145,6 +145,55 @@ class Qwen3CheckpointTest(TestCase):
 
         [(_, state)] = backend.prefill_chunk([[2, 3]], [None], [None], [True])
         backend.release_state(state)
+
+    @torch.inference_mode()
+    def test_packed_mixed_batch_matches_separate_execution(self):
+        reference = self.reference_model()
+        reference.save_pretrained(self.path)
+        backend = self.load_backend()
+        short = [2, 3, 4]
+        [(sampled, short_state)] = backend.prefill_chunk([short], [None], [None], [True])
+        self.addCleanup(backend.release_state, short_state)
+
+        rows = [
+            BatchInput([sampled], short_state, None, sample=True, decode=True),
+            BatchInput([6, 7, 8], None, None, sample=False, decode=False),
+        ]
+        with patch.object(backend.model, "forward", wraps=backend.model.forward) as forward:
+            [(short_token, _, _), (partial_token, long_state, _)] = backend.execute_batch(rows)
+            forward.assert_called_once()
+            inputs = forward.call_args.kwargs
+            self.assertEqual(inputs["input_ids"].tolist(), [sampled, 6, 7, 8])
+            self.assertEqual(inputs["position_ids"].tolist(), [3, 0, 1, 2])
+            self.assertEqual(inputs["logits_indices"].tolist(), [0])
+        self.addCleanup(backend.release_state, long_state)
+        self.assertIsNone(partial_token)
+        expected = reference(torch.tensor([[*short, sampled]])).logits[0, -1].argmax().item()
+        self.assertEqual(short_token, expected)
+        self.assertEqual(short_state.token_count, 4)
+
+        [(long_token, _, _)] = backend.execute_batch([
+            BatchInput([9, 10], long_state, None, sample=True, decode=False),
+        ])
+        expected = reference(torch.tensor([[6, 7, 8, 9, 10]])).logits[0, -1].argmax().item()
+        self.assertEqual(long_token, expected)
+        self.assertEqual(long_state.token_count, 5)
+
+    @torch.inference_mode()
+    def test_packed_batch_can_compute_chunks_without_sampling(self):
+        self.reference_model().save_pretrained(self.path)
+        backend = self.load_backend()
+        rows = [
+            BatchInput([2, 3, 4], None, None, sample=False, decode=False),
+            BatchInput([5], None, None, sample=False, decode=False),
+        ]
+        with patch.object(backend.model.lm_head, "forward", wraps=backend.model.lm_head.forward) as head:
+            results = backend.execute_batch(rows)
+        for _, state, _ in results:
+            self.addCleanup(backend.release_state, state)
+        self.assertEqual([token for token, _, _ in results], [None, None])
+        self.assertEqual([state.token_count for _, state, _ in results], [3, 1])
+        self.assertEqual(head.call_args.args[0].size(0), 0)
 
     def test_native_backend_uses_all_generation_config_eos_ids(self):
         reference = self.reference_model()

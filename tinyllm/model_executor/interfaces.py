@@ -1,6 +1,7 @@
 """Interface between scheduling and model execution."""
 from __future__ import annotations
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Protocol
 
 from ..kv_cache import PrefixMatch
@@ -29,8 +30,19 @@ def is_eos_token(token: int, eos_token_id: int | Sequence[int] | None) -> bool:
     return token == eos_token_id
 
 
+@dataclass(frozen=True)
+class BatchInput:
+    """One request's token slice, state, and sampling and decode hints."""
+
+    tokens: Sequence[int]
+    state: object | None
+    prefix_match: PrefixMatch | None
+    sample: bool
+    decode: bool
+
+
 class ModelBackend(Protocol):
-    """Execute batched decode and chunked prefill.
+    """Execute a batch of request token slices.
 
     RequestBatchError, KVBatchCapacityError, and BackendBatchOutOfMemory
     must leave input state reusable.
@@ -40,9 +52,8 @@ class ModelBackend(Protocol):
 
     def encode(self, prompt: str) -> list[int]: ...
     def decode(self, tokens: Sequence[int]) -> str: ...
-    def prefill_chunk(self, token_chunks: Sequence[Sequence[int]],
-                      states: Sequence[object | None],
-                      prefix_matches: Sequence[PrefixMatch | None],
-                      final_chunks: Sequence[bool], *,
-                      prefill_backend: str = "hf") -> list[tuple[int | None, object]]: ...
-    def decode_step(self, tokens: Sequence[int], states: Sequence[object]) -> list[tuple[int, object, bool]]: ...
+    def execute_batch(
+        self, rows: Sequence[BatchInput], *, prefill_backend: str = "packed",
+    ) -> list[tuple[int | None, object, bool]]:
+        """Return the sampled token, updated state, and stop flag for each row."""
+        ...
