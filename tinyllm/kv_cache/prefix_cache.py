@@ -19,22 +19,12 @@ class PrefixMatch:
     block_table: BlockTable | None
 
 
-@dataclass
-class _CachedBlock:
-    block_id: BlockId
-    parent: bytes | None
-    child_count: int = 0
-
-
 class ExactPrefixCache:
     """Cache full-block KV prefixes, keyed by cumulative token-prefix hashes.
 
     The cache owns one reference to each cached block. A match creates another
     owned block table for the request. Partial blocks are never cached, so a
     request can only append into private storage.
-
-    Descendants precede their ancestors in LRU order, so capacity eviction
-    removes leaves and keeps every remaining prefix reachable.
     """
 
     def __init__(self, manager: PagedKVCacheManager, max_cached_blocks: int = 256):
@@ -43,7 +33,7 @@ class ExactPrefixCache:
         self.manager = manager
         self.block_size = manager.block_size
         self.max_cached_blocks = max_cached_blocks
-        self._entries: OrderedDict[bytes, _CachedBlock] = OrderedDict()
+        self._entries: OrderedDict[bytes, BlockId] = OrderedDict()
         self.hits = 0
         self.misses = 0
         self.tokens_saved = 0
@@ -66,10 +56,10 @@ class ExactPrefixCache:
         block_count = max(0, (prompt_length - 1) // self.block_size)
         entries: list[tuple[bytes, BlockId]] = []
         for digest in islice(hashes, block_count):
-            entry = self._entries.get(digest)
-            if entry is None:
+            block_id = self._entries.get(digest)
+            if block_id is None:
                 break
-            entries.append((digest, entry.block_id))
+            entries.append((digest, block_id))
         return entries
 
     def lookup_blocks(self, token_ids: Sequence[int]) -> list[BlockId]:
@@ -79,28 +69,20 @@ class ExactPrefixCache:
         )]
 
     def ensure_free_blocks(self, required: int, *, keep: Collection[BlockId]) -> bool:
-        """Evict cache-owned LRU leaves if doing so can meet the budget."""
+        """Evict only cache-owned LRU blocks if doing so can meet the budget."""
         shortfall = required - self.manager.free_blocks
         if shortfall <= 0:
             return True
-        evictable: list[bytes] = []
-        removed_children: dict[bytes, int] = {}
-        for digest, entry in self._entries.items():
-            # Children are visited first. A parent becomes a candidate only
-            # after all its children have been selected for this eviction.
-            if entry.child_count != removed_children.get(digest, 0):
-                continue
-            if entry.block_id in keep or self.manager.ref_count(entry.block_id) != 1:
-                continue
-            evictable.append(digest)
-            if len(evictable) == shortfall:
-                break
-            if entry.parent is not None:
-                removed_children[entry.parent] = removed_children.get(entry.parent, 0) + 1
+        evictable = []
+        for digest, block_id in self._entries.items():
+            if block_id not in keep and self.manager.ref_count(block_id) == 1:
+                evictable.append(digest)
+                if len(evictable) == shortfall:
+                    break
         if len(evictable) < shortfall:
             return False
         for digest in evictable:
-            self._evict_leaf(digest)
+            self.manager.release_block(self._entries.pop(digest))
         return True
 
     def match(self, token_ids: Sequence[int]) -> PrefixMatch:
@@ -114,7 +96,7 @@ class ExactPrefixCache:
         matched_tokens = len(block_ids) * self.block_size
         if block_ids:
             table = self.manager.table_from_blocks(block_ids, matched_tokens)
-            for digest, _ in reversed(entries):
+            for digest, _ in entries:
                 self._entries.move_to_end(digest)
             self.hits += 1
             self.tokens_saved += matched_tokens
@@ -127,38 +109,22 @@ class ExactPrefixCache:
 
     def insert_hashes(self, hashes: Iterable[bytes], block_table: BlockTable) -> None:
         full_blocks = min(block_table.num_blocks, self.max_cached_blocks)
-        entries = list(zip(islice(hashes, full_blocks), block_table.block_ids))
-        added: list[bytes] = []
-        parent = None
-        # Register parents before their children, then set the LRU order.
-        try:
-            for digest, block_id in entries:
-                if digest not in self._entries:
-                    self.manager.retain_block(block_id)
-                    self._entries[digest] = _CachedBlock(block_id, parent)
-                    added.append(digest)
-                    if parent is not None:
-                        self._entries[parent].child_count += 1
-                parent = digest
-        except ValueError:
-            for digest in reversed(added):
-                self._evict_leaf(digest)
-            raise
+        for digest, block_id in zip(islice(hashes, full_blocks), block_table.block_ids):
+            existing = self._entries.get(digest)
+            if existing is not None:
+                self._entries.move_to_end(digest)
+                continue
 
-        for digest, _ in reversed(entries):
-            self._entries.move_to_end(digest)
-        while len(self._entries) > self.max_cached_blocks:
-            self._evict_leaf(next(iter(self._entries)))
-
-    def _evict_leaf(self, digest: bytes) -> None:
-        entry = self._entries.pop(digest)
-        if entry.parent is not None:
-            self._entries[entry.parent].child_count -= 1
-        self.manager.release_block(entry.block_id)
+            self.manager.retain_block(block_id)
+            self._entries[digest] = block_id
+            while len(self._entries) > self.max_cached_blocks:
+                _, evicted_block = self._entries.popitem(last=False)
+                self.manager.release_block(evicted_block)
 
     def clear(self) -> None:
         while self._entries:
-            self._evict_leaf(next(iter(self._entries)))
+            _, block_id = self._entries.popitem(last=False)
+            self.manager.release_block(block_id)
 
     def snapshot(self) -> dict[str, int]:
         return {
