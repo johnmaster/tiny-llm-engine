@@ -5,6 +5,19 @@ Prefix caching is enabled by default for backends with a paged KV cache. Use
 `--disable-prefix-caching` on the CLI or `EngineConfig(enable_prefix_caching=False)`
 in Python to turn it off.
 
+`EngineConfig.max_prefix_cache_blocks` (default 256) limits the number of
+physical KV blocks indexed by the prefix cache. It previously limited the
+number of blocks for which the cache itself held a reference. The index now
+counts both idle blocks and blocks still held by running requests.
+
+When an insertion exceeds this limit, the engine removes hash mappings for idle
+blocks first. If that leaves the index over its limit, it can also remove
+mappings for blocks held by other running requests. Those requests keep their
+KV data and can continue decoding. Later requests can lose prefix hits, including
+hits on deeper blocks if lookup stops at a removed prefix. To avoid evictions
+caused by this index limit, set it to at least the backend's KV block pool size
+(`backend.kv_cache.manager.num_blocks` for the PyTorch backend).
+
 ## Tests
 
 - `tests/unit/` covers scheduler and KV cache behavior.

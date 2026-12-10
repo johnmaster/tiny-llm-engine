@@ -155,6 +155,31 @@ class SchedulerAdmissionTest(TestCase):
         scheduler.step()
         self.assertEqual(outside.status, "finished")
 
+    def test_admission_bound_counts_idle_cached_pages_once_and_allows_held_hits(self):
+        backend = _BlockBackend(num_blocks=4)
+        scheduler = Scheduler(backend, EngineConfig(max_num_seqs=1))
+        manager = backend.kv_cache.manager
+        held = manager.allocate(4)
+        self.addCleanup(manager.release, held)
+        scheduler.prefix_cache.insert(backend.encode("abcd"), held)
+        idle = manager.allocate(4)
+        scheduler.prefix_cache.insert(backend.encode("wxyz"), idle)
+        manager.release(idle)
+        uncached = manager.allocate(8)
+        self.addCleanup(manager.release, uncached)
+        self.assertEqual(manager.free_blocks, 1)
+        self.assertEqual(scheduler.prefix_cache.cached_blocks, 2)
+
+        too_large = scheduler.add_request("111122223", max_tokens=1)
+        shares_held = scheduler.add_request("abcd5", max_tokens=1)
+        with patch.object(scheduler, "_reserve_request", wraps=scheduler._reserve_request) as reserve:
+            scheduler.step()
+
+        self.assertEqual([call.args[0] for call in reserve.call_args_list], [shares_held])
+        self.assertEqual(too_large.status, "waiting")
+        self.assertEqual(shares_held.status, "finished")
+        self.assertEqual(shares_held.prefix_cached_tokens, 4)
+
     def test_deferred_backfill_does_not_move_ahead_of_the_queue_head(self):
         backend = _BlockBackend(num_blocks=3)
         scheduler = Scheduler(backend, EngineConfig(max_num_seqs=3))
@@ -185,7 +210,8 @@ class SchedulerAdmissionTest(TestCase):
             self.assertEqual(digest.call_count, 2)
             scheduler.step()
             self.assertEqual(first.status, "finished")
-            self.assertEqual(backend.kv_cache.manager.free_blocks, 1)
+            self.assertEqual(backend.kv_cache.manager.free_blocks, 3)
+            self.assertEqual(scheduler.prefix_cache.cached_blocks, 2)
             self.assertEqual(digest.call_count, 2)
 
             second = scheduler.add_request("abcd0000z", max_tokens=1)
@@ -420,7 +446,7 @@ class SchedulerAdmissionTest(TestCase):
         self.assertEqual(stats["kv_blocked"], 0)
         self.assertEqual(stats["kv_blocked_events"], 2)
 
-    def test_blocked_decode_reclaims_cache_only_pages_before_failing(self):
+    def test_decode_reuses_idle_cached_pages_without_preempting(self):
         backend = _BlockBackend(num_blocks=2)
         scheduler = Scheduler(backend)
         request = scheduler.add_request("abcd", max_tokens=2)
@@ -433,6 +459,7 @@ class SchedulerAdmissionTest(TestCase):
         scheduler.step()
         self.assertEqual(request.status, "finished")
         self.assertEqual(request.output_tokens, [1, 1])
+        self.assertEqual(scheduler.stats()["preemption_count"], 0)
         self.assertEqual(scheduler.stats()["prefix_cache"]["cached_blocks"], 1)
 
     def test_prefill_oom_splits_batch_and_reduces_only_the_affected_chunk_limit(self):

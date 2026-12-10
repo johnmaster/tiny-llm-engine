@@ -72,6 +72,7 @@ class PagedKVTensorStore:
         if self.torch.device(self.device).type == "cuda":
             self.torch.cuda.synchronize(self.device)
 
+        self.manager.clear_cached_blocks()
         buffers = [
             buffer
             for pair in self._vmm_storage if pair is not None

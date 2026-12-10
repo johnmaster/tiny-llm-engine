@@ -240,7 +240,7 @@ class Scheduler:
         return True
 
     def _make_decode_room(self, error: KVBatchCapacityError, requeued: list[Request]) -> bool:
-        """Try reclaiming cached pages or preempting a request before retrying decode.
+        """Try preempting a request before retrying a decode reservation.
 
         The return value indicates whether to retry the reservation. The next
         backend attempt determines whether the remaining rows fit.
@@ -250,10 +250,6 @@ class Scheduler:
         if manager is None or required is None:
             return False
         with self._lock:
-            cache = self.prefix_cache
-            if cache is not None and manager.free_blocks < required:
-                if cache.ensure_free_blocks(required, keep=()):
-                    return True
             return self._preempt_newest(requeued)
 
     def _reset_for_requeue(self, req: Request) -> bool:
@@ -281,8 +277,8 @@ class Scheduler:
     def _update_kv_blocked(self) -> None:
         """Refresh pending KV waits under the state lock.
 
-        Drop inactive requests, try reclaiming cache-owned pages, and unblock
-        rows whose next reservation fits the current pool.
+        Drop inactive requests and unblock rows whose next reservation fits
+        the current pool.
         """
         manager = self._kv_manager
         if not self._kv_blocked or manager is None:
@@ -292,11 +288,6 @@ class Scheduler:
             request_id: blocked for request_id, blocked in self._kv_blocked.items()
             if request_id in active
         }
-        if not self._kv_blocked:
-            return
-        required = min(blocks for blocks, _ in self._kv_blocked.values())
-        if manager.free_blocks < required and self.prefix_cache is not None:
-            self.prefix_cache.ensure_free_blocks(required, keep=())
         free = manager.free_blocks
         self._kv_blocked = {
             request_id: blocked for request_id, blocked in self._kv_blocked.items()
@@ -509,15 +500,17 @@ class Scheduler:
     def _find_admission(self, reserved: int, limit: int) -> tuple[int, int | None] | None:
         """Scan the queue window and return an index and its additional KV budget.
 
-        Use a cheap capacity bound before checking prefix hits and eviction.
+        Use a cheap capacity bound before checking prefix hits.
         An index paired with None identifies a failed request to remove. A
         bare None means the scan found no candidate.
         """
         manager = self._kv_manager
-        budget = 0 if manager is None else manager.free_blocks - reserved
-        if self.prefix_cache is not None:
-            # A cached page can contribute either a hit or an eviction.
-            budget += self.prefix_cache.cached_blocks
+        budget = 0
+        if manager is not None:
+            capacity = (
+                manager.free_or_cached_blocks if self.prefix_cache is not None else manager.free_blocks
+            )
+            budget = capacity - reserved
         for index, req in enumerate(islice(self._waiting, limit)):
             blocks = self._admission_blocks(req) if manager is not None else 0
             if blocks > budget:
@@ -537,7 +530,7 @@ class Scheduler:
         """Confirm that a request fits and retain its matched prefix pages.
 
         Return the number of additional blocks to count against the current
-        admission budget, or None if the request cannot fit even after eviction.
+        admission budget, or None if the request cannot fit.
         """
         manager = self._kv_manager
         if manager is None:
@@ -548,10 +541,11 @@ class Scheduler:
 
         matched = cache.lookup_hashes(req._prefix_hashes, prompt_length=len(req._prefill_tokens))
         blocks -= len(matched)
-        if not cache.ensure_free_blocks(reserved + blocks, keep={block_id for _, block_id in matched}):
+        match = cache.retain_match(matched, required_free_blocks=reserved + blocks)
+        if match is None:
             return None
         # A match owns its pages until the first prefill chunk consumes it.
-        req.prefix_match = match = cache.retain_match(matched)
+        req.prefix_match = match
         req.prefix_cached_tokens = match.matched_tokens
         req.prefill_cursor = match.matched_tokens
         return blocks

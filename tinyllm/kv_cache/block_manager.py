@@ -6,9 +6,10 @@ must be copied before writing (copy-on-write).
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from itertools import islice
 from threading import RLock
 from .interfaces import BlockId, BlockTable, CopyBlock
 
@@ -53,13 +54,22 @@ class PagedKVCacheManager:
         # instead of growing through the entire pool across short requests.
         self._free: deque[BlockId] = deque(range(num_blocks))
         self._recycled: list[BlockId] = []
+        self._cached_free: OrderedDict[BlockId, None] = OrderedDict()
+        self._block_hashes: dict[BlockId, bytes] = {}
+        self._cached_by_hash: dict[bytes, dict[BlockId, None]] = {}
         self._ref_counts = [0] * num_blocks
         self._lock = RLock()
 
     @property
     def free_blocks(self) -> int:
         with self._lock:
-            return len(self._free) + len(self._recycled)
+            return len(self._free) + len(self._recycled) + len(self._cached_free)
+
+    @property
+    def free_or_cached_blocks(self) -> int:
+        """Count allocatable pages and held pages that could serve prefix hits."""
+        with self._lock:
+            return len(self._free) + len(self._recycled) + len(self._block_hashes)
 
     @property
     def used_blocks(self) -> int:
@@ -69,6 +79,89 @@ class PagedKVCacheManager:
         self._validate_block_id(block_id)
         with self._lock:
             return self._ref_counts[block_id]
+
+    @property
+    def cached_blocks(self) -> int:
+        with self._lock:
+            return len(self._block_hashes)
+
+    def cache_full_blocks(
+        self, hashes: Iterable[bytes], table: BlockTable, limit: int,
+    ) -> None:
+        """Index complete pages without acquiring a request reference."""
+        with self._lock:
+            self._validate_table(table)
+            full_blocks = min(table.token_count // self.block_size, limit)
+            entries = list(zip(islice(hashes, full_blocks), table.block_ids))
+            # Give newly indexed suffixes lower priority if the metadata cap
+            # later has to drop associations for pages still held by requests.
+            for digest, block_id in reversed(entries):
+                if self._block_hashes.get(block_id) == digest:
+                    continue
+                if block_id in self._block_hashes:
+                    self._forget_cached_block(block_id)
+                self._block_hashes[block_id] = digest
+                self._cached_by_hash.setdefault(digest, {})[block_id] = None
+
+            while len(self._block_hashes) > limit and self._cached_free:
+                self._forget_cached_block(next(iter(self._cached_free)))
+            if len(self._block_hashes) > limit:
+                current = {block_id for _, block_id in entries}
+                excess = len(self._block_hashes) - limit
+                older = (block_id for block_id in self._block_hashes if block_id not in current)
+                for block_id in list(islice(older, excess)):
+                    self._forget_cached_block(block_id)
+
+    def lookup_cached_prefix(self, hashes: Iterable[bytes]) -> list[tuple[bytes, BlockId]]:
+        with self._lock:
+            entries = []
+            for digest in hashes:
+                blocks = self._cached_by_hash.get(digest)
+                if blocks is None:
+                    break
+                entries.append((digest, next(iter(blocks))))
+            return entries
+
+    def retain_cached_prefix(
+        self, entries: Iterable[tuple[bytes, BlockId]], *, required_free_blocks: int,
+    ) -> BlockTable | None:
+        """Claim a nonempty preview if it is valid and leaves the requested space."""
+        with self._lock:
+            block_ids = []
+            for digest, block_id in entries:
+                if self._block_hashes.get(block_id) != digest:
+                    return None
+                block_ids.append(block_id)
+            if not block_ids:
+                return None
+            if len(set(block_ids)) != len(block_ids):
+                raise ValueError("a physical block cannot appear twice in one block table")
+            free_hits = sum(self._ref_counts[block_id] == 0 for block_id in block_ids)
+            if required_free_blocks + free_hits > self.free_blocks:
+                return None
+            for block_id in block_ids:
+                if self._ref_counts[block_id] == 0:
+                    del self._cached_free[block_id]
+                self._ref_counts[block_id] += 1
+            return BlockTable(block_ids, len(block_ids) * self.block_size, self._owner)
+
+    def clear_cached_blocks(self) -> None:
+        """Invalidate every cached page, preserving references held by requests."""
+        with self._lock:
+            self._recycled.extend(self._cached_free)
+            self._cached_free.clear()
+            self._block_hashes.clear()
+            self._cached_by_hash.clear()
+
+    def _forget_cached_block(self, block_id: BlockId) -> None:
+        digest = self._block_hashes.pop(block_id)
+        blocks = self._cached_by_hash[digest]
+        del blocks[block_id]
+        if not blocks:
+            del self._cached_by_hash[digest]
+        if block_id in self._cached_free:
+            del self._cached_free[block_id]
+            self._recycled.append(block_id)
 
     def allocate(self, num_tokens: int) -> BlockTable:
         """Allocate enough blocks for a sequence with ``num_tokens`` tokens."""
@@ -219,8 +312,14 @@ class PagedKVCacheManager:
         with self._lock:
             if self._ref_counts[block_id] <= 0:
                 raise ValueError(f"block {block_id} is not allocated")
-            self._ref_counts[block_id] -= 1
-            if self._ref_counts[block_id] == 0:
+            self._release_block(block_id)
+
+    def _release_block(self, block_id: BlockId) -> None:
+        self._ref_counts[block_id] -= 1
+        if self._ref_counts[block_id] == 0:
+            if block_id in self._block_hashes:
+                self._cached_free[block_id] = None
+            else:
                 self._recycled.append(block_id)
 
     def ensure_writable(self, table: BlockTable, logical_block: int,
@@ -234,16 +333,18 @@ class PagedKVCacheManager:
                 self.block_size,
                 max(0, table.token_count - logical_block * self.block_size),
             )
-            return self._copy_on_write(table, logical_block, valid_tokens, copy_block)
+            block_id = self._copy_on_write(table, logical_block, valid_tokens, copy_block)
+            if block_id in self._block_hashes:
+                self._forget_cached_block(block_id)
+            return block_id
 
     def release(self, table: BlockTable) -> None:
         """Release a table and return blocks with no remaining references."""
         with self._lock:
             self._validate_table(table)
-            for block_id in table.block_ids:
-                self._ref_counts[block_id] -= 1
-                if self._ref_counts[block_id] == 0:
-                    self._recycled.append(block_id)
+            # Deeper cached pages enter the eviction queue before their prefix.
+            for block_id in reversed(table.block_ids):
+                self._release_block(block_id)
             table._released = True
 
     def block_for_token(self, table: BlockTable, token_index: int) -> tuple[BlockId, int]:
@@ -258,10 +359,11 @@ class PagedKVCacheManager:
     def snapshot(self) -> dict[str, int]:
         """Return a small allocator status snapshot suitable for scheduler stats."""
         with self._lock:
+            free_blocks = self.free_blocks
             return {
                 "total_blocks": self.num_blocks,
-                "free_blocks": len(self._free) + len(self._recycled),
-                "used_blocks": self.num_blocks - len(self._free) - len(self._recycled),
+                "free_blocks": free_blocks,
+                "used_blocks": self.num_blocks - free_blocks,
                 "block_size": self.block_size,
             }
 
@@ -287,7 +389,7 @@ class PagedKVCacheManager:
         return destination
 
     def _take_blocks(self, count: int) -> list[BlockId]:
-        free_count = len(self._free) + len(self._recycled)
+        free_count = self.free_blocks
         if count > free_count:
             raise KVCacheOutOfBlocks(
                 f"KV block pool exhausted: requested {count} blocks, "
@@ -295,7 +397,14 @@ class PagedKVCacheManager:
             )
         ids = []
         for _ in range(count):
-            ids.append(self._recycled.pop() if self._recycled else self._free.popleft())
+            if self._recycled:
+                block_id = self._recycled.pop()
+            elif self._free:
+                block_id = self._free.popleft()
+            else:
+                block_id, _ = self._cached_free.popitem(last=False)
+                self._forget_cached_block(block_id)
+            ids.append(block_id)
         for block_id in ids:
             self._ref_counts[block_id] = 1
         return ids
