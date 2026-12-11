@@ -1,9 +1,17 @@
+# Python 依赖
 torch>=2.4
 transformers>=4.45
 
+# GPU 部署命令记录
+# 按需复制单条命令或完整命令块到终端。
+
+# === Git 发布记录 ===
+
 git push --force-with-lease origin main
 
-vultr
+
+# === GPU 服务器准备、模型下载和推理 ===
+# vultr
 
 python -m pip install -U modelscope
 mkdir -p /root/models
@@ -20,6 +28,8 @@ python -m tinyllm \
   --prompt "你好" \
   --max-tokens 64
 
+
+# === CUDA 13.0 环境安装和自检 ===
 # 1. 创建独立环境
 conda create -n tinyllm python=3.12 -y
 conda activate tinyllm
@@ -83,6 +93,8 @@ print("CUDA test: SUCCESS")
 PY
 
 
+
+# === FlashAttention 4 安装和验证 ===
 # install flash-attention-4
 conda activate tinyllm
 
@@ -116,18 +128,22 @@ python -m tinyllm \
   --max-tokens 64
 
 
-tmux usage
+
+# === tmux 会话管理 ===
+# tmux usage
 
 sudo apt update
 sudo apt install tmux -y
 tmux new -s conda_setup
 tmux ls
 tmux attach -t conda_setup
-ctrl + B + D
+# ctrl + B + D
 exit
 
 
-install the download python file
+
+# === 离线 wheel 和模型传输 ===
+# install the download python file
 
 mkdir /root/wheels
 scp -P 32128 torch-cu130-wheels.tar.gz root@223.109.239.36:/root/
@@ -136,7 +152,7 @@ python -m pip install \
     --no-index \
     --find-links=/root/wheels
 
-install flash-attention4
+# install flash-attention4
 
 scp -P 32128 flash-attn4-wheels.tar.gz   root@223.109.239.36:/root/
 python -m pip install --no-index --find-links . --pre   'flash-attn-4[cu13]==4.0.0b40'   'torch==2.11.0+cu130'
@@ -145,5 +161,7 @@ python -m pip install --no-index --find-links . --pre   'flash-attn-4[cu13]==4.0
 tar -xzvf torch-cu130-wheels.tar.gz -C /root/wheels/
 scp -P 32128 models.tar.gz  root@223.109.239.36:/root/
 
+
+# === Git 工作区同步记录 ===
 git fetch origin
 git reset --hard origin/main
