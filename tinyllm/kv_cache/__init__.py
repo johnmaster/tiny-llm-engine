@@ -1,4 +1,4 @@
-"""Paged KV block allocation and prefix-cache interfaces."""
+"""Public interfaces for paged KV allocation, tensor storage, and prefix reuse."""
 
 from .block_manager import KVBatchCapacityError, KVCacheOutOfBlocks, PagedKVCacheManager
 from .interfaces import BlockId, BlockTable, KVCacheManager, PrefixCache

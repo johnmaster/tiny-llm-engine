@@ -1,8 +1,10 @@
 """Contracts for paged KV storage and prefix-cache implementations."""
+
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Callable, Protocol, Sequence
+from typing import Protocol
 
 BlockId = int
 CopyBlock = Callable[[BlockId, BlockId, int], None]
@@ -33,11 +35,14 @@ class BlockTable:
 
 
 class KVCacheManager(Protocol):
+    """Allocate, share, and release physical pages referenced by request tables."""
+
     def allocate(self, num_tokens: int) -> BlockTable: ...
     def append(self, table: BlockTable, num_tokens: int) -> BlockTable: ...
     def fork(self, table: BlockTable) -> BlockTable: ...
-    def ensure_writable(self, table: BlockTable, logical_block: int,
-                        copy_block: CopyBlock | None = None) -> BlockId: ...
+    def ensure_writable(
+        self, table: BlockTable, logical_block: int, copy_block: CopyBlock | None = None
+    ) -> BlockId: ...
     def release(self, table: BlockTable) -> None: ...
     def table_from_blocks(self, block_ids: list[BlockId], token_count: int) -> BlockTable: ...
     def retain_block(self, block_id: BlockId) -> None: ...
@@ -45,5 +50,7 @@ class KVCacheManager(Protocol):
 
 
 class PrefixCache(Protocol):
+    """Match a sequence prefix and index the KV pages computed for it."""
+
     def match(self, token_ids: Sequence[int]) -> object: ...
     def insert(self, token_ids: Sequence[int], block_table: BlockTable) -> None: ...

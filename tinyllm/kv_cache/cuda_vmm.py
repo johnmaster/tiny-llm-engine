@@ -5,12 +5,13 @@ is mapped in allocation-granularity-sized chunks as KV blocks are touched.
 PyTorch views the reserved range through DLPack; Triton continues to receive
 ordinary strided CUDA tensors with stable data pointers.
 """
+
 from __future__ import annotations
 
 import ctypes
 import ctypes.util
-from dataclasses import dataclass
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -23,6 +24,12 @@ _CU_MEM_ALLOC_GRANULARITY_MINIMUM = 0
 _DL_DEVICE_CUDA = 2
 _DL_DATA_TYPE_FLOAT = 2
 _DL_DATA_TYPE_BFLOAT = 4
+_DLPACK_CAPSULE_NAME = b"dltensor"
+_DLPACK_DTYPES = {
+    "torch.bfloat16": (_DL_DATA_TYPE_BFLOAT, 16),
+    "torch.float16": (_DL_DATA_TYPE_FLOAT, 16),
+    "torch.float32": (_DL_DATA_TYPE_FLOAT, 32),
+}
 logger = logging.getLogger(__name__)
 
 
@@ -96,7 +103,9 @@ _DLManagedTensor._fields_ = [
 
 @dataclass
 class _DLPackOwner:
-    buffer: "CudaVirtualBuffer"
+    """Keep the buffer and the C objects referenced by DLPack alive together."""
+
+    buffer: CudaVirtualBuffer
     managed: _DLManagedTensor
     shape: Any
     strides: Any
@@ -122,9 +131,9 @@ _DLPACK_DELETER = _DLPackDeleter(_dlmanaged_deleter)
 def _capsule_destructor(capsule_address: int) -> None:
     """Release a DLPack tensor if its capsule was never consumed by PyTorch."""
     name = _PY_CAPSULE_GET_NAME(capsule_address)
-    if name != b"dltensor":
+    if name != _DLPACK_CAPSULE_NAME:
         return
-    managed_ptr = _PY_CAPSULE_GET_POINTER(capsule_address, b"dltensor")
+    managed_ptr = _PY_CAPSULE_GET_POINTER(capsule_address, _DLPACK_CAPSULE_NAME)
     if managed_ptr:
         _dlmanaged_deleter(ctypes.cast(managed_ptr, _DLManagedTensorPointer))
 
@@ -146,7 +155,7 @@ _PY_CAPSULE_GET_POINTER.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 
 
 class _CudaDriver:
-    def __init__(self):
+    def __init__(self) -> None:
         library = ctypes.util.find_library("cuda") or "libcuda.so.1"
         try:
             self.lib = ctypes.CDLL(library)
@@ -155,27 +164,53 @@ class _CudaDriver:
                 "CUDA virtual memory requires the NVIDIA CUDA driver library (libcuda)"
             ) from exc
         self._bind("cuInit", [ctypes.c_uint])
-        self._bind("cuMemGetAllocationGranularity", [
-            ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(_CUmemAllocationProp),
-            ctypes.c_int,
-        ])
-        self._bind("cuMemAddressReserve", [
-            ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t, ctypes.c_size_t,
-            ctypes.c_uint64, ctypes.c_ulonglong,
-        ])
+        self._bind(
+            "cuMemGetAllocationGranularity",
+            [
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(_CUmemAllocationProp),
+                ctypes.c_int,
+            ],
+        )
+        self._bind(
+            "cuMemAddressReserve",
+            [
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.c_uint64,
+                ctypes.c_ulonglong,
+            ],
+        )
         self._bind("cuMemAddressFree", [ctypes.c_uint64, ctypes.c_size_t])
-        self._bind("cuMemCreate", [
-            ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t,
-            ctypes.POINTER(_CUmemAllocationProp), ctypes.c_ulonglong,
-        ])
-        self._bind("cuMemMap", [
-            ctypes.c_uint64, ctypes.c_size_t, ctypes.c_size_t,
-            ctypes.c_uint64, ctypes.c_ulonglong,
-        ])
-        self._bind("cuMemSetAccess", [
-            ctypes.c_uint64, ctypes.c_size_t,
-            ctypes.POINTER(_CUmemAccessDesc), ctypes.c_size_t,
-        ])
+        self._bind(
+            "cuMemCreate",
+            [
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.c_size_t,
+                ctypes.POINTER(_CUmemAllocationProp),
+                ctypes.c_ulonglong,
+            ],
+        )
+        self._bind(
+            "cuMemMap",
+            [
+                ctypes.c_uint64,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.c_uint64,
+                ctypes.c_ulonglong,
+            ],
+        )
+        self._bind(
+            "cuMemSetAccess",
+            [
+                ctypes.c_uint64,
+                ctypes.c_size_t,
+                ctypes.POINTER(_CUmemAccessDesc),
+                ctypes.c_size_t,
+            ],
+        )
         self._bind("cuMemUnmap", [ctypes.c_uint64, ctypes.c_size_t])
         self._bind("cuMemRelease", [ctypes.c_uint64])
         self._bind("cuGetErrorName", [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)])
@@ -223,8 +258,7 @@ def _align_up(value: int, alignment: int) -> int:
 class CudaVirtualBuffer:
     """Stable CUDA virtual range whose physical backing grows by KV blocks."""
 
-    def __init__(self, *, torch: Any, shape: tuple[int, ...], dtype: Any,
-                 device: Any):
+    def __init__(self, *, torch: Any, shape: tuple[int, ...], dtype: Any, device: Any) -> None:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA VMM was requested but CUDA is unavailable")
         torch.cuda.init()
@@ -232,8 +266,9 @@ class CudaVirtualBuffer:
         self.shape = shape
         self.dtype = dtype
         self.device = torch.device(device)
-        self.device_id = (self.device.index if self.device.index is not None
-                          else torch.cuda.current_device())
+        self.device_id = (
+            self.device.index if self.device.index is not None else torch.cuda.current_device()
+        )
         torch.cuda.set_device(self.device_id)
         self.element_size = torch.empty((), dtype=dtype).element_size()
         self.logical_bytes = self.element_size
@@ -244,7 +279,8 @@ class CudaVirtualBuffer:
         granularity = ctypes.c_size_t()
         self._driver._check(
             self._driver.lib.cuMemGetAllocationGranularity(
-                ctypes.byref(granularity), ctypes.byref(prop),
+                ctypes.byref(granularity),
+                ctypes.byref(prop),
                 _CU_MEM_ALLOC_GRANULARITY_MINIMUM,
             ),
             "cuMemGetAllocationGranularity",
@@ -274,9 +310,10 @@ class CudaVirtualBuffer:
         self.torch.cuda.set_device(self.device_id)
         if num_blocks < 0 or num_blocks > self.shape[0]:
             raise ValueError("requested block count is outside the reserved CUDA range")
-        target = _align_up(self.logical_bytes * num_blocks // self.shape[0], self.granularity)
-        if target > self.reserved_bytes:
-            target = self.reserved_bytes
+        target = min(
+            _align_up(self.logical_bytes * num_blocks // self.shape[0], self.granularity),
+            self.reserved_bytes,
+        )
         if target <= self.committed_bytes:
             return
 
@@ -285,46 +322,38 @@ class CudaVirtualBuffer:
             _CUmemLocation(_CU_MEM_LOCATION_TYPE_DEVICE, self.device_id),
             _CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
         )
-        offset = self.committed_bytes
-        while offset < target:
-            size = target - offset
-            handle = ctypes.c_uint64()
+        address = self.address + self.committed_bytes
+        size = target - self.committed_bytes
+        handle = ctypes.c_uint64()
+        self._driver._check(
+            self._driver.lib.cuMemCreate(ctypes.byref(handle), size, ctypes.byref(prop), 0),
+            "cuMemCreate",
+        )
+        mapped = False
+        try:
             self._driver._check(
-                self._driver.lib.cuMemCreate(
-                    ctypes.byref(handle), size, ctypes.byref(prop), 0
-                ),
-                "cuMemCreate",
+                self._driver.lib.cuMemMap(address, size, 0, handle.value, 0),
+                "cuMemMap",
             )
-            address = self.address + offset
-            try:
-                self._driver._check(
-                    self._driver.lib.cuMemMap(address, size, 0, handle.value, 0),
-                    "cuMemMap",
-                )
-                self._driver._check(
-                    self._driver.lib.cuMemSetAccess(
-                        address, size, ctypes.byref(access), 1
-                    ),
-                    "cuMemSetAccess",
-                )
-            except Exception:
+            mapped = True
+            self._driver._check(
+                self._driver.lib.cuMemSetAccess(address, size, ctypes.byref(access), 1),
+                "cuMemSetAccess",
+            )
+        except Exception:
+            if mapped:
                 self._driver.lib.cuMemUnmap(address, size)
-                self._driver.lib.cuMemRelease(handle.value)
-                raise
-            self._mapped.append((address, size, handle.value))
-            offset += size
+            self._driver.lib.cuMemRelease(handle.value)
+            raise
+        self._mapped.append((address, size, handle.value))
         self.committed_bytes = target
 
     def as_torch_tensor(self) -> Any:
         dtype_name = str(self.dtype)
-        if dtype_name == "torch.bfloat16":
-            code, bits = _DL_DATA_TYPE_BFLOAT, 16
-        elif dtype_name == "torch.float16":
-            code, bits = _DL_DATA_TYPE_FLOAT, 16
-        elif dtype_name == "torch.float32":
-            code, bits = _DL_DATA_TYPE_FLOAT, 32
-        else:
+        dtype = _DLPACK_DTYPES.get(dtype_name)
+        if dtype is None:
             raise TypeError(f"CUDA VMM does not support KV dtype {dtype_name}")
+        code, bits = dtype
 
         shape = (ctypes.c_int64 * len(self.shape))(*self.shape)
         strides_values = [1] * len(self.shape)
@@ -341,16 +370,16 @@ class CudaVirtualBuffer:
             ctypes.cast(strides, ctypes.POINTER(ctypes.c_int64)),
             0,
         )
-        managed.manager_ctx = ctypes.c_void_p(ctypes.addressof(managed))
+        managed_address = ctypes.addressof(managed)
+        managed.manager_ctx = ctypes.c_void_p(managed_address)
         managed.deleter = _DLPACK_DELETER
-        key = ctypes.addressof(managed)
-        _DLPACK_OWNERS[key] = _DLPackOwner(self, managed, shape, strides)
-        capsule = _PY_CAPSULE_NEW(
-            ctypes.cast(ctypes.pointer(managed), ctypes.c_void_p),
-            b"dltensor",
-            ctypes.cast(_CAPSULE_DESTRUCTOR, ctypes.c_void_p),
-        )
+        _DLPACK_OWNERS[managed_address] = _DLPackOwner(self, managed, shape, strides)
         try:
+            capsule = _PY_CAPSULE_NEW(
+                managed_address,
+                _DLPACK_CAPSULE_NAME,
+                ctypes.cast(_CAPSULE_DESTRUCTOR, ctypes.c_void_p),
+            )
             return self.torch.utils.dlpack.from_dlpack(capsule)
         except Exception:
             _dlmanaged_deleter(ctypes.pointer(managed))
@@ -379,9 +408,7 @@ def probe_cuda_vmm(torch: Any, device: Any, dtype: Any) -> tuple[bool, str | Non
     buffer: CudaVirtualBuffer | None = None
     tensor: Any = None
     try:
-        buffer = CudaVirtualBuffer(
-            torch=torch, shape=(1,), dtype=dtype, device=device
-        )
+        buffer = CudaVirtualBuffer(torch=torch, shape=(1,), dtype=dtype, device=device)
         buffer.commit_blocks(1)
         tensor = buffer.as_torch_tensor()
         tensor.zero_()

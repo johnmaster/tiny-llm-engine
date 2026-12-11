@@ -1,12 +1,14 @@
 """Per-layer contiguous storage for GPU block-table KV attention."""
+
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack
 from typing import Any
 
-from .cuda_vmm import CudaVirtualBuffer, probe_cuda_vmm
 from .block_manager import PagedKVCacheManager
+from .cuda_vmm import CudaVirtualBuffer, probe_cuda_vmm
 from .interfaces import BlockId, BlockTable
 
 logger = logging.getLogger(__name__)
@@ -20,9 +22,18 @@ class PagedKVTensorStore:
     ``gather_layer`` remains for backends that require a conventional dense cache.
     """
 
-    def __init__(self, *, torch: Any, num_blocks: int, block_size: int,
-                 num_layers: int, num_kv_heads: int, head_dim: int,
-                 dtype: Any, device: Any):
+    def __init__(
+        self,
+        *,
+        torch: Any,
+        num_blocks: int,
+        block_size: int,
+        num_layers: int,
+        num_kv_heads: int,
+        head_dim: int,
+        dtype: Any,
+        device: Any,
+    ) -> None:
         self.torch = torch
         self.block_size = block_size
         self.num_layers = num_layers
@@ -50,9 +61,7 @@ class PagedKVTensorStore:
         self._vmm_storage: list[tuple[CudaVirtualBuffer, CudaVirtualBuffer] | None] = [
             None
         ] * num_layers
-        self.manager = PagedKVCacheManager(
-            num_blocks, block_size, copy_block=self._copy_block
-        )
+        self.manager = PagedKVCacheManager(num_blocks, block_size, copy_block=self._copy_block)
 
     def allocate(self, num_tokens: int) -> BlockTable:
         return self.manager.allocate(num_tokens)
@@ -66,19 +75,12 @@ class PagedKVTensorStore:
     def close(self) -> None:
         """Release physical cache storage while keeping the manager reusable."""
         if self.manager.used_blocks:
-            raise RuntimeError(
-                "cannot close KV storage while block tables are still allocated"
-            )
+            raise RuntimeError("cannot close KV storage while block tables are still allocated")
         if self.torch.device(self.device).type == "cuda":
             self.torch.cuda.synchronize(self.device)
 
         self.manager.clear_cached_blocks()
-        buffers = [
-            buffer
-            for pair in self._vmm_storage if pair is not None
-            for buffer in pair
-        ]
-        for buffer in buffers:
+        for buffer in self._vmm_buffers():
             buffer.close(synchronize=False)
         self._storage = [None] * self.num_layers
         self._vmm_storage = [None] * self.num_layers
@@ -95,12 +97,12 @@ class PagedKVTensorStore:
             if all(storage is not None for storage in self._storage):
                 return self.manager.num_blocks
             return 0
-        vmm_blocks = max(
-            (buffer.committed_blocks
-             for pair in self._vmm_storage if pair is not None for buffer in pair),
-            default=0,
-        )
-        return vmm_blocks
+        return max((buffer.committed_blocks for buffer in self._vmm_buffers()), default=0)
+
+    def _vmm_buffers(self) -> Iterator[CudaVirtualBuffer]:
+        for pair in self._vmm_storage:
+            if pair is not None:
+                yield from pair
 
     @property
     def storage_backend(self) -> str:
@@ -111,22 +113,26 @@ class PagedKVTensorStore:
         if not tables:
             raise ValueError("at least one block table is required")
         torch = self.torch
-        max_pages = max(len(table.block_ids) for table in tables)
-        page_table = torch.zeros((len(tables), max_pages), dtype=torch.int32,
-                                 device=self.device)
+        max_pages = max(table.num_blocks for table in tables)
+        page_table = torch.zeros((len(tables), max_pages), dtype=torch.int32, device=self.device)
         for row, table in enumerate(tables):
             if table.released:
                 raise RuntimeError("cannot use a released KV block table")
-            page_table[row, :len(table.block_ids)] = torch.tensor(
+            page_table[row, : table.num_blocks] = torch.tensor(
                 table.block_ids, dtype=torch.int32, device=self.device
             )
-        lengths = torch.tensor([table.token_count for table in tables],
-                               dtype=torch.int32, device=self.device)
+        lengths = torch.tensor(
+            [table.token_count for table in tables], dtype=torch.int32, device=self.device
+        )
         return page_table, lengths
 
     def device_append_slots(
-        self, tables: Sequence[BlockTable], old_lengths: Sequence[int],
-        query_lengths: Sequence[int], *, packed: bool = False,
+        self,
+        tables: Sequence[BlockTable],
+        old_lengths: Sequence[int],
+        query_lengths: Sequence[int],
+        *,
+        packed: bool = False,
     ) -> Any:
         """Map query tokens to writable slots in packed or padded order."""
         if not tables or len(tables) != len(old_lengths) or len(tables) != len(query_lengths):
@@ -137,15 +143,9 @@ class PagedKVTensorStore:
             if start < 0 or length < 0 or start + length > table.token_count:
                 raise ValueError("K/V write is outside the table's valid token range")
             slots = []
-            position = start
-            end = start + length
-            while position < end:
-                logical_block, offset = divmod(position, self.block_size)
-                block_id = self.manager.ensure_writable(table, logical_block)
-                count = min(end - position, self.block_size - offset)
+            for block_id, offset, count in self._writable_spans(table, start, length):
                 first_slot = block_id * self.block_size + offset
                 slots.extend(range(first_slot, first_slot + count))
-                position += count
             if packed:
                 rows.extend(slots)
             else:
@@ -153,8 +153,9 @@ class PagedKVTensorStore:
                 rows.append(slots)
         return self.torch.tensor(rows, dtype=self.torch.int64, device=self.device)
 
-    def write_layer(self, table: BlockTable, layer_idx: int, start: int,
-                    key: Any, value: Any) -> None:
+    def write_layer(
+        self, table: BlockTable, layer_idx: int, start: int, key: Any, value: Any
+    ) -> None:
         """Write [tokens, kv_heads, head_dim] K/V tensors at a logical offset."""
         self._validate_layer(layer_idx)
         if start < 0 or start + key.shape[0] > table.token_count:
@@ -165,16 +166,28 @@ class PagedKVTensorStore:
             raise ValueError("K/V tensor dimensions do not match this cache's model layout")
 
         cursor = 0
-        while cursor < key.shape[0]:
-            token_pos = start + cursor
-            logical_block, offset = divmod(token_pos, self.block_size)
-            block_id = self.manager.ensure_writable(table, logical_block)
-            count = min(key.shape[0] - cursor, self.block_size - offset)
+        for block_id, offset, count in self._writable_spans(table, start, key.shape[0]):
             key_cache, value_cache = self._ensure_layer(layer_idx, block_id + 1)
-            key_block, value_block = key_cache[block_id], value_cache[block_id]
-            key_block[offset:offset + count].copy_(key[cursor:cursor + count])
-            value_block[offset:offset + count].copy_(value[cursor:cursor + count])
+            source = slice(cursor, cursor + count)
+            destination = slice(offset, offset + count)
+            key_cache[block_id, destination].copy_(key[source])
+            value_cache[block_id, destination].copy_(value[source])
             cursor += count
+
+    def _writable_spans(
+        self,
+        table: BlockTable,
+        start: int,
+        length: int,
+    ) -> Iterator[tuple[BlockId, int, int]]:
+        """Yield the writable physical block, offset, and length of each span."""
+        position, end = start, start + length
+        while position < end:
+            logical_block, offset = divmod(position, self.block_size)
+            block_id = self.manager.ensure_writable(table, logical_block)
+            count = min(end - position, self.block_size - offset)
+            yield block_id, offset, count
+            position += count
 
     def gather_layer(self, table: BlockTable, layer_idx: int) -> tuple[Any, Any]:
         """Gather one table into HF layout [1, heads, tokens, head_dim]."""
@@ -211,22 +224,9 @@ class PagedKVTensorStore:
         if storage is None:
             # Paged forward can allocate storage inside inference mode; dense writes reuse it.
             with self.torch.inference_mode(False):
-                shape = (self.manager.num_blocks, self.block_size, self.num_kv_heads,
-                         self.head_dim)
+                shape = (self.manager.num_blocks, self.block_size, self.num_kv_heads, self.head_dim)
                 if self._use_cuda_vmm:
-                    key_buffer = CudaVirtualBuffer(
-                        torch=self.torch, shape=shape, dtype=self.dtype, device=self.device
-                    )
-                    try:
-                        value_buffer = CudaVirtualBuffer(
-                            torch=self.torch, shape=shape, dtype=self.dtype,
-                            device=self.device,
-                        )
-                        storage = (key_buffer.as_torch_tensor(), value_buffer.as_torch_tensor())
-                    except Exception:
-                        key_buffer.close()
-                        raise
-                    self._vmm_storage[layer_idx] = (key_buffer, value_buffer)
+                    storage = self._allocate_vmm_layer(layer_idx, shape)
                 else:
                     storage = (
                         self.torch.empty(shape, dtype=self.dtype, device=self.device),
@@ -240,16 +240,33 @@ class PagedKVTensorStore:
                     buffer.commit_blocks(required_blocks)
         return storage
 
-    def _copy_block(self, source: BlockId, destination: BlockId, valid_tokens: int) -> None:
-        for layer_idx in range(self.num_layers):
-            key_cache, value_cache = self._ensure_layer(
-                layer_idx, max(source, destination) + 1
+    def _allocate_vmm_layer(self, layer_idx: int, shape: tuple[int, ...]) -> tuple[Any, Any]:
+        with ExitStack() as cleanup:
+            key_buffer = CudaVirtualBuffer(
+                torch=self.torch,
+                shape=shape,
+                dtype=self.dtype,
+                device=self.device,
             )
-            source_key, source_value = key_cache[source], value_cache[source]
-            destination_key = key_cache[destination]
-            destination_value = value_cache[destination]
-            destination_key[:valid_tokens].copy_(source_key[:valid_tokens])
-            destination_value[:valid_tokens].copy_(source_value[:valid_tokens])
+            cleanup.callback(key_buffer.close)
+            value_buffer = CudaVirtualBuffer(
+                torch=self.torch,
+                shape=shape,
+                dtype=self.dtype,
+                device=self.device,
+            )
+            cleanup.callback(value_buffer.close)
+            storage = (key_buffer.as_torch_tensor(), value_buffer.as_torch_tensor())
+            cleanup.pop_all()
+        self._vmm_storage[layer_idx] = (key_buffer, value_buffer)
+        return storage
+
+    def _copy_block(self, source: BlockId, destination: BlockId, valid_tokens: int) -> None:
+        required_blocks = max(source, destination) + 1
+        for layer_idx in range(self.num_layers):
+            key_cache, value_cache = self._ensure_layer(layer_idx, required_blocks)
+            key_cache[destination, :valid_tokens].copy_(key_cache[source, :valid_tokens])
+            value_cache[destination, :valid_tokens].copy_(value_cache[source, :valid_tokens])
 
     def _validate_layer(self, layer_idx: int) -> None:
         if layer_idx < 0 or layer_idx >= self.num_layers:
