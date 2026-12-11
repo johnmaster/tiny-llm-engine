@@ -3,20 +3,27 @@
 Loads native Qwen3 or Transformers models, uses greedy sampling, and connects
 supported architectures to paged attention through registered adapters.
 """
+
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import chain
 from numbers import Integral
-from typing import Any, Sequence
+from typing import Any
 
 from ...kv_cache import BlockTable, PagedKVTensorStore, PrefixMatch
 from ...kv_cache.cuda_vmm import CudaVMMOutOfMemory
 from ..adapters import resolve_model_adapter
-from ..interfaces import BatchInput, BackendBatchOutOfMemory, BackendFatalError, RequestBatchError, is_eos_token
+from ..interfaces import (
+    BackendBatchOutOfMemory,
+    BackendFatalError,
+    BatchInput,
+    RequestBatchError,
+    is_eos_token,
+)
 from . import paged_forward
 from .decode_graph import PagedDecodeGraph
 
@@ -63,8 +70,7 @@ def _validate_backend_options(
         raise ValueError(f"{attention_backend} requires a CUDA device")
     if paged_prefill_block_m not in (16, 32) or paged_prefill_block_n not in (64, 128):
         raise ValueError(
-            "paged prefill tiles must use block_m in {16, 32} "
-            "and block_n in {64, 128}"
+            "paged prefill tiles must use block_m in {16, 32} and block_n in {64, 128}"
         )
     if max_num_seqs < 1 or max_model_len < 1 or kv_block_size < 1:
         raise ValueError("max_num_seqs, max_model_len, and kv_block_size must be positive")
@@ -73,21 +79,31 @@ def _validate_backend_options(
 
 def _supports_native_qwen3(config: Any) -> bool:
     """Check whether the config uses the native Qwen3 checkpoint layout."""
-    return (
-        config.model_type == "qwen3"
-        and not getattr(config, "quantization_config", None)
-        and not getattr(config, "use_sliding_window", False)
-        and all(kind == "full_attention" for kind in (getattr(config, "layer_types", None) or ()))
-    )
+    if (
+        config.model_type != "qwen3"
+        or getattr(config, "quantization_config", None)
+        or getattr(config, "use_sliding_window", False)
+    ):
+        return False
+    layer_types = getattr(config, "layer_types", None) or ()
+    return all(kind == "full_attention" for kind in layer_types)
 
 
 class TorchCausalLMBackend:
-    def __init__(self, model_name_or_path: str, *, dtype: str = "auto", device: str = "cuda",
-                 attention_backend: str = "sdpa", max_num_seqs: int = 8,
-                 max_model_len: int = 8192, kv_block_size: int = 16,
-                 paged_prefill_block_m: int = 16,
-                 paged_prefill_block_n: int = 64,
-                 enable_cuda_graph_decode: bool = False):
+    def __init__(
+        self,
+        model_name_or_path: str,
+        *,
+        dtype: str = "auto",
+        device: str = "cuda",
+        attention_backend: str = "sdpa",
+        max_num_seqs: int = 8,
+        max_model_len: int = 8192,
+        kv_block_size: int = 16,
+        paged_prefill_block_m: int = 16,
+        paged_prefill_block_n: int = 64,
+        enable_cuda_graph_decode: bool = False,
+    ) -> None:
         try:
             import torch
             from transformers import AutoConfig, AutoTokenizer, GenerationConfig
@@ -95,9 +111,15 @@ class TorchCausalLMBackend:
             raise RuntimeError("GPU backend requires: pip install -e '.[gpu]'") from exc
 
         model_dtype = _validate_backend_options(
-            torch, dtype=dtype, device=device, attention_backend=attention_backend,
-            max_num_seqs=max_num_seqs, max_model_len=max_model_len, kv_block_size=kv_block_size,
-            paged_prefill_block_m=paged_prefill_block_m, paged_prefill_block_n=paged_prefill_block_n,
+            torch,
+            dtype=dtype,
+            device=device,
+            attention_backend=attention_backend,
+            max_num_seqs=max_num_seqs,
+            max_model_len=max_model_len,
+            kv_block_size=kv_block_size,
+            paged_prefill_block_m=paged_prefill_block_m,
+            paged_prefill_block_n=paged_prefill_block_n,
         )
         self.torch = torch
         self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
@@ -109,13 +131,16 @@ class TorchCausalLMBackend:
         config = AutoConfig.from_pretrained(model_name_or_path)
         self.model = self._load_model(model_name_or_path, config, model_dtype, attention_backend)
         self.model.eval()
-        if attention_backend.startswith("flash_attention") and self.model.dtype not in (torch.float16, torch.bfloat16):
+        if attention_backend.startswith("flash_attention") and self.model.dtype not in (
+            torch.float16,
+            torch.bfloat16,
+        ):
             raise RuntimeError(
                 f"{attention_backend} requires float16 or bfloat16 model weights; "
                 f"loaded dtype is {self.model.dtype}. Set --dtype bfloat16 or --dtype float16."
             )
         self.attention_backend = attention_backend
-        config = getattr(self.model.config, "text_config", None) or self.model.config
+        text_config = getattr(self.model.config, "text_config", None) or self.model.config
         generation_config = getattr(self.model, "generation_config", None)
         if generation_config is None:
             # The native model loader only loads the model config and weights.
@@ -125,12 +150,12 @@ class TorchCausalLMBackend:
                 pass
         self.eos_token_id = getattr(generation_config, "eos_token_id", None)
         if self.eos_token_id is None:
-            self.eos_token_id = getattr(config, "eos_token_id", None)
+            self.eos_token_id = getattr(text_config, "eos_token_id", None)
         if self.eos_token_id is None:
             self.eos_token_id = self.tokenizer.eos_token_id
-        self._vocab_size = getattr(config, "vocab_size", None)
+        self._vocab_size = getattr(text_config, "vocab_size", None)
         self._fatal_error: str | None = None
-        self.model_adapter = resolve_model_adapter(config)
+        self.model_adapter = resolve_model_adapter(text_config)
         self._supports_packed_forward = False
         if self.model_adapter is not None and self.model_adapter.name == "qwen3":
             from ..models.qwen3 import Qwen3ForCausalLM
@@ -138,54 +163,64 @@ class TorchCausalLMBackend:
             self._supports_packed_forward = isinstance(self.model, Qwen3ForCausalLM)
         self.paged_prefill_block_m = paged_prefill_block_m
         self.paged_prefill_block_n = paged_prefill_block_n
+        self._paged_context: dict[str, Any] | None = None
         self._configure_attention_layers(attention_backend)
 
+        max_pages = (max_model_len + kv_block_size - 1) // kv_block_size
+        self.kv_block_size = kv_block_size
+        self.kv_cache = self._create_kv_cache(text_config, max_num_seqs * max_pages)
+        self._configure_paged_attention(text_config)
+        self._decode_graph: PagedDecodeGraph | None = None
+        if enable_cuda_graph_decode:
+            graph_max_pages = min(max_pages, self.kv_cache.manager.num_blocks)
+            self._decode_graph = self._make_decode_graph(graph_max_pages, max_num_seqs)
+
+    def _create_kv_cache(self, config: Any, max_blocks: int) -> PagedKVTensorStore:
+        torch = self.torch
+        block_size = self.kv_block_size
         num_layers = len(self._attention_layers) or int(config.num_hidden_layers)
         num_kv_heads = int(getattr(config, "num_key_value_heads", config.num_attention_heads))
-        head_dim = int(getattr(config, "head_dim", config.hidden_size // config.num_attention_heads))
-        max_pages = (max_model_len + kv_block_size - 1) // kv_block_size
-        max_blocks = max_num_seqs * max_pages
+        head_dim = int(
+            getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+        )
         if self.device.type == "cuda":
             free_bytes, _ = torch.cuda.mem_get_info(self.device)
-            bytes_per_block = (num_layers * 2 * num_kv_heads * head_dim * kv_block_size
-                               * torch.empty((), dtype=self.model.dtype).element_size())
+            bytes_per_element = torch.empty((), dtype=self.model.dtype).element_size()
+            bytes_per_block = (
+                num_layers * 2 * num_kv_heads * head_dim * block_size * bytes_per_element
+            )
             # Reserve GPU memory for dense batches, logits, and CUDA workspaces.
             memory_limited_blocks = max(1, int(free_bytes * 0.45) // bytes_per_block)
             max_blocks = min(max_blocks, memory_limited_blocks)
-        self.kv_block_size = kv_block_size
-        self.kv_cache = PagedKVTensorStore(
+        return PagedKVTensorStore(
             torch=torch,
             num_blocks=max_blocks,
-            block_size=kv_block_size,
+            block_size=block_size,
             num_layers=num_layers,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
             dtype=self.model.dtype,
             device=self.device,
         )
-        self._paged_context: dict[str, Any] | None = None
-        self._paged_decode_enabled = self.model_adapter is not None
-        if self._paged_decode_enabled:
-            if self.device.type == "cuda":
-                from ...ops.cuda_kernels import load_cuda_kernels
 
-                load_cuda_kernels()
-            self._paged_attention_calls = [0] * len(self._attention_modules)
-            self._paged_prefill_calls = [0] * len(self._attention_modules)
-            paged_forward.install_paged_attention(self)
-        else:
-            self._paged_attention_calls = []
-            self._paged_prefill_calls = []
-        if (getattr(config, "model_type", None) in ("qwen2", "qwen3")
-                and not self._paged_decode_enabled):
-            raise RuntimeError(
-                f"This Transformers {config.model_type} implementation is not supported "
-                "by the registered model adapter"
-            )
-        self._decode_graph = (
-            self._make_decode_graph(min(max_pages, max_blocks), max_num_seqs)
-            if enable_cuda_graph_decode else None
-        )
+    def _configure_paged_attention(self, config: Any) -> None:
+        self._paged_decode_enabled = self.model_adapter is not None
+        num_paged_layers = len(self._attention_modules) if self._paged_decode_enabled else 0
+        self._paged_attention_calls = [0] * num_paged_layers
+        self._paged_prefill_calls = [0] * num_paged_layers
+        if not self._paged_decode_enabled:
+            if getattr(config, "model_type", None) in ("qwen2", "qwen3"):
+                raise RuntimeError(
+                    f"This Transformers {config.model_type} implementation is not supported "
+                    "by the registered model adapter"
+                )
+            return
+
+        if self.device.type == "cuda":
+            from ...ops.cuda_kernels import load_cuda_kernels
+
+            load_cuda_kernels()
+        paged_forward.install_paged_attention(self)
 
     def _make_decode_graph(self, max_pages: int, max_batch_size: int) -> PagedDecodeGraph | None:
         """Limit capture to the CUDA decode path with the native Qwen3 RoPE."""
@@ -193,10 +228,12 @@ class TorchCausalLMBackend:
             from ...attention.triton_paged import triton
             from ..models.qwen3 import Qwen3ForCausalLM, RotaryEmbedding
 
-            if (isinstance(self.model, Qwen3ForCausalLM)
-                    and isinstance(self.model.model.rotary_emb, RotaryEmbedding)
-                    and triton is not None
-                    and hasattr(self.torch.ops.tinyllm_cuda, "reshape_and_cache")):
+            if (
+                isinstance(self.model, Qwen3ForCausalLM)
+                and isinstance(self.model.model.rotary_emb, RotaryEmbedding)
+                and triton is not None
+                and hasattr(self.torch.ops.tinyllm_cuda, "reshape_and_cache")
+            ):
                 return PagedDecodeGraph(self, max_pages, max_batch_size)
         logger.warning(
             "CUDA Graph decode requires native Qwen3 on CUDA with default RoPE, "
@@ -214,7 +251,8 @@ class TorchCausalLMBackend:
             candidate_modules = self.model_adapter.find_attention_modules(self.model)
         else:
             candidate_modules = [
-                (name, module) for name, module in self.model.named_modules()
+                (name, module)
+                for name, module in self.model.named_modules()
                 if name.endswith(".self_attn") and hasattr(module, "config")
             ]
         for name, module in candidate_modules:
@@ -225,39 +263,47 @@ class TorchCausalLMBackend:
             self._attention_modules.append((name, module))
             self._attention_calls[name] = 0
 
-            def count_attention_call(_module: Any, _inputs: Any, _output: Any,
-                                     layer_name: str = name) -> None:
+            def count_attention_call(
+                _module: Any, _inputs: Any, output: Any, layer_name: str = name
+            ) -> None:
                 if self._paged_context is not None and "graph_layer_pages" in self._paged_context:
                     return
                 self._attention_calls[layer_name] += 1
                 if self._attention_output_capture is not None:
-                    attention_output = _output[0] if isinstance(_output, tuple) else _output
+                    attention_output = output[0] if isinstance(output, tuple) else output
                     if isinstance(attention_output, self.torch.Tensor):
                         self._attention_output_capture[layer_name] = attention_output.detach()
 
             module.register_forward_hook(count_attention_call)
 
-        if self.model_adapter is not None and len(self._attention_modules) != len(candidate_modules):
+        if self.model_adapter is not None and len(self._attention_modules) != len(
+            candidate_modules
+        ):
             raise RuntimeError(
                 f"The {self.model_adapter.name} adapter found attention layers without "
                 "a configured attention backend"
             )
 
-        mismatched = [(name, backend) for name, backend in self._attention_layers
-                      if backend != attention_backend]
+        mismatched = [
+            (name, backend)
+            for name, backend in self._attention_layers
+            if backend != attention_backend
+        ]
         if mismatched:
             details = ", ".join(f"{name}={backend}" for name, backend in mismatched)
             raise RuntimeError(
                 f"Some attention layers did not select {attention_backend}: {details}"
             )
 
-    def _load_model(self, model_name_or_path: str, config: Any, dtype: Any,
-                    attention_backend: str) -> Any:
+    def _load_model(
+        self, model_name_or_path: str, config: Any, dtype: Any, attention_backend: str
+    ) -> Any:
         if _supports_native_qwen3(config):
             from ..safetensors_checkpoint import SafetensorsCheckpoint
 
             checkpoint = SafetensorsCheckpoint.find(
-                model_name_or_path, getattr(config, "_commit_hash", None),
+                model_name_or_path,
+                getattr(config, "_commit_hash", None),
             )
             if checkpoint is not None:
                 from ..models.qwen3 import load_qwen3
@@ -268,8 +314,11 @@ class TorchCausalLMBackend:
 
         try:
             return AutoModelForCausalLM.from_pretrained(
-                model_name_or_path, config=config, dtype=dtype,
-                attn_implementation=attention_backend, low_cpu_mem_usage=True,
+                model_name_or_path,
+                config=config,
+                dtype=dtype,
+                attn_implementation=attention_backend,
+                low_cpu_mem_usage=True,
             ).to(self.device)
         except (ImportError, RuntimeError, ValueError) as exc:
             if attention_backend == "sdpa":
@@ -294,25 +343,34 @@ class TorchCausalLMBackend:
         prefill_layers = sum(count > 0 for count in self._paged_prefill_calls)
         if self._paged_decode_enabled:
             paged_layers = sum(count > 0 for count in self._paged_attention_calls)
-            decode_mode = f"Triton paged decode {paged_layers}/{len(self._paged_attention_calls)} layers"
+            decode_mode = (
+                f"Triton paged decode {paged_layers}/{len(self._paged_attention_calls)} layers"
+            )
             if self._decode_graph is not None:
                 decode_mode += f", CUDA Graph replays: {self._decode_graph.replays}"
         else:
             decode_mode = "HF dense cache"
-        prefill_mode = (f"Triton paged prefill {prefill_layers}/{total} layers"
-                        if prefill_layers else self.attention_backend)
+        prefill_mode = (
+            f"Triton paged prefill {prefill_layers}/{total} layers"
+            if prefill_layers
+            else self.attention_backend
+        )
         adapter_name = self.model_adapter.name if self.model_adapter is not None else "HF"
-        return (f"Model adapter: {adapter_name}; attention layers executed: {invoked}/{total}; "
-                f"prefill backend: {prefill_mode}; decode: {decode_mode}")
+        return (
+            f"Model adapter: {adapter_name}; attention layers executed: {invoked}/{total}; "
+            f"prefill backend: {prefill_mode}; decode: {decode_mode}"
+        )
 
     def kv_cache_summary(self) -> str:
         """Runtime diagnostic: summarize KV storage allocation and commitment."""
         stats = self.kv_cache.manager.snapshot()
-        return (f"Paged KV storage: backend={self.kv_cache.storage_backend}; "
-                f"block_size={self.kv_block_size}; "
-                f"active_blocks={self.kv_cache.materialized_blocks}/"
-                f"{stats['total_blocks']}; committed_blocks="
-                f"{self.kv_cache.committed_blocks}/{stats['total_blocks']}")
+        return (
+            f"Paged KV storage: backend={self.kv_cache.storage_backend}; "
+            f"block_size={self.kv_block_size}; "
+            f"active_blocks={self.kv_cache.materialized_blocks}/"
+            f"{stats['total_blocks']}; committed_blocks="
+            f"{self.kv_cache.committed_blocks}/{stats['total_blocks']}"
+        )
 
     def release_state(self, state: object) -> None:
         if isinstance(state, _SequenceState):
@@ -428,13 +486,20 @@ class TorchCausalLMBackend:
             )
 
     def _validate_row(
-        self, row: int, tokens: Sequence[int], state: object | None, match: PrefixMatch | None,
+        self,
+        row: int,
+        tokens: Sequence[int],
+        state: object | None,
+        match: PrefixMatch | None,
     ) -> BlockTable | None:
-        if not len(tokens):
+        if len(tokens) == 0:
             raise RequestBatchError(row, "prefill chunks must contain at least one token")
-        if any(not isinstance(token, Integral) or token < 0
-               or (self._vocab_size is not None and token >= self._vocab_size)
-               for token in tokens):
+        if any(
+            not isinstance(token, Integral)
+            or token < 0
+            or (self._vocab_size is not None and token >= self._vocab_size)
+            for token in tokens
+        ):
             raise RequestBatchError(row, "token ID is outside the model vocabulary")
         table = None
         if state is not None:
@@ -445,7 +510,9 @@ class TorchCausalLMBackend:
             if not isinstance(match, PrefixMatch):
                 raise RequestBatchError(row, "invalid prefix match")
             if table is not None and match.block_table is not None:
-                raise RequestBatchError(row, "a prefill chunk cannot use both state and prefix match")
+                raise RequestBatchError(
+                    row, "a prefill chunk cannot use both state and prefix match"
+                )
             if match.matched_tokens != getattr(match.block_table, "token_count", 0):
                 raise RequestBatchError(row, "prefix match length does not match its KV table")
             if table is None:
@@ -470,24 +537,39 @@ class TorchCausalLMBackend:
             # reserve_batch has already rolled back this attempt.
             raise BackendBatchOutOfMemory(str(exc)) from exc
         except RuntimeError as exc:
-            message = str(exc).lower()
-            if self.device.type == "cuda" and any(marker in message for marker in (
-                "device-side assert", "illegal memory access", "misaligned address",
-                "unspecified launch failure", "context is destroyed", "context has been destroyed",
-            )):
-                self._fatal_error = str(exc)
-                raise BackendFatalError(str(exc)) from exc
-            if self.device.type == "cuda" and any(marker in message for marker in (
-                "cuda out of memory", "cuda error: out of memory",
-                "triton error [cuda]: out of memory",
-            )):
-                raise BackendBatchOutOfMemory(str(exc)) from exc
+            if self.device.type == "cuda":
+                message = str(exc).lower()
+                if any(
+                    marker in message
+                    for marker in (
+                        "device-side assert",
+                        "illegal memory access",
+                        "misaligned address",
+                        "unspecified launch failure",
+                        "context is destroyed",
+                        "context has been destroyed",
+                    )
+                ):
+                    self._fatal_error = str(exc)
+                    raise BackendFatalError(str(exc)) from exc
+                if any(
+                    marker in message
+                    for marker in (
+                        "cuda out of memory",
+                        "cuda error: out of memory",
+                        "triton error [cuda]: out of memory",
+                    )
+                ):
+                    raise BackendBatchOutOfMemory(str(exc)) from exc
             raise
         finally:
             self._paged_context = None
 
     def execute_batch(
-        self, rows: Sequence[BatchInput], *, prefill_backend: str = "packed",
+        self,
+        rows: Sequence[BatchInput],
+        *,
+        prefill_backend: str = "packed",
     ) -> list[tuple[int | None, object, bool]]:
         """Run a token batch using packed native Qwen3 or a compatible backend."""
         if not rows:
@@ -500,42 +582,130 @@ class TorchCausalLMBackend:
         if packed:
             return self._execute_packed(rows)
         results = self.prefill_chunk(
-            [row.tokens for row in rows], [row.state for row in rows],
-            [row.prefix_match for row in rows], [row.sample for row in rows],
+            [row.tokens for row in rows],
+            [row.state for row in rows],
+            [row.prefix_match for row in rows],
+            [row.sample for row in rows],
             prefill_backend="hf" if prefill_backend == "packed" else prefill_backend,
         )
-        return [(token, state, token is not None and is_eos_token(token, self.eos_token_id))
-                for token, state in results]
+        return [
+            (token, state, token is not None and is_eos_token(token, self.eos_token_id))
+            for token, state in results
+        ]
 
     def _execute_packed(self, rows: Sequence[BatchInput]) -> list[tuple[int | None, object, bool]]:
         torch, device = self.torch, self.device
-        originals = [self._validate_row(index, row.tokens, row.state, row.prefix_match)
-                     for index, row in enumerate(rows)]
+        originals = [
+            self._validate_row(index, row.tokens, row.state, row.prefix_match)
+            for index, row in enumerate(rows)
+        ]
         old_lengths = [table.token_count if table is not None else 0 for table in originals]
         query_lengths = [len(row.tokens) for row in rows]
         with self._execution_scope(), self.kv_cache.manager.reserve_batch(
             zip(originals, query_lengths),
         ) as tables, torch.inference_mode():
-            self._paged_context = paged_forward.prepare_packed_batch(self, tables, old_lengths, query_lengths)
-            input_ids = torch.tensor(list(chain.from_iterable(row.tokens for row in rows)),
-                                     dtype=torch.long, device=device)
-            positions = list(chain.from_iterable(range(old, old + count)
-                                                for old, count in zip(old_lengths, query_lengths)))
+            self._paged_context = paged_forward.prepare_packed_batch(
+                self, tables, old_lengths, query_lengths
+            )
+            input_ids = torch.tensor(
+                list(chain.from_iterable(row.tokens for row in rows)),
+                dtype=torch.long,
+                device=device,
+            )
+            positions = list(
+                chain.from_iterable(
+                    range(old, old + count) for old, count in zip(old_lengths, query_lengths)
+                )
+            )
             position_ids = torch.tensor(positions, dtype=torch.long, device=device)
             ends = self._paged_context["query_start_loc"][1:]
             sampled_positions = [end - 1 for row, end in zip(rows, ends) if row.sample]
             logits_indices = torch.tensor(sampled_positions, dtype=torch.long, device=device)
-            result = self.model(input_ids=input_ids, position_ids=position_ids,
-                                use_cache=False, logits_indices=logits_indices, return_dict=True)
+            result = self.model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                use_cache=False,
+                logits_indices=logits_indices,
+                return_dict=True,
+            )
             if result.logits.size(0) != len(sampled_positions):
                 raise BackendFatalError("model returned the wrong number of packed logits")
             sampled = iter(result.logits.argmax(dim=-1).tolist())
             outputs = []
             for row, original, table in zip(rows, originals, tables):
                 token = next(sampled) if row.sample else None
+                # reserve_batch commits the appended pages to the original table when it exists.
                 state = _SequenceState(original if original is not None else table)
-                outputs.append((token, state, token is not None and is_eos_token(token, self.eos_token_id)))
+                outputs.append(
+                    (token, state, token is not None and is_eos_token(token, self.eos_token_id))
+                )
         return outputs
+
+    def _prepare_paged_prefill(
+        self,
+        tables: list[BlockTable],
+        old_lengths: list[int],
+        chunk_lengths: list[int],
+        attention_observer: paged_forward.PagedAttentionObserver | None,
+    ) -> None:
+        torch = self.torch
+        context: dict[str, Any] = {
+            "mode": "prefill",
+            "tables": tables,
+            "old_lengths": old_lengths,
+            "query_lengths": chunk_lengths,
+            "old_lengths_tensor": torch.tensor(old_lengths, dtype=torch.int32, device=self.device),
+            "query_lengths_tensor": torch.tensor(
+                chunk_lengths, dtype=torch.int32, device=self.device
+            ),
+        }
+        if attention_observer is not None:
+            context["attention_observer"] = attention_observer
+        self._paged_context = context
+        paged_forward.prepare_paged_batch(self, context)
+
+    def _prepare_prefill_inputs(
+        self,
+        token_chunks: Sequence[Sequence[int]],
+        old_lengths: list[int],
+        chunk_lengths: list[int],
+        *,
+        dense_past_width: int | None,
+    ) -> tuple[Any, Any, Any]:
+        """Right-pad input chunks and mask the left padding of dense KV histories."""
+        torch = self.torch
+        batch_size, width = len(token_chunks), max(chunk_lengths)
+        input_ids = torch.full(
+            (batch_size, width),
+            self.tokenizer.pad_token_id,
+            dtype=torch.long,
+            device=self.device,
+        )
+        position_ids = torch.zeros_like(input_ids)
+        attention_mask = None
+        if dense_past_width is not None:
+            attention_mask = torch.zeros(
+                (batch_size, dense_past_width + width),
+                dtype=torch.long,
+                device=self.device,
+            )
+        for row, (chunk, old_length, chunk_length) in enumerate(
+            zip(token_chunks, old_lengths, chunk_lengths)
+        ):
+            input_ids[row, :chunk_length] = torch.tensor(
+                chunk, dtype=torch.long, device=self.device
+            )
+            position_ids[row, :chunk_length] = torch.arange(
+                old_length,
+                old_length + chunk_length,
+                dtype=torch.long,
+                device=self.device,
+            )
+            if dense_past_width is not None:
+                start = dense_past_width - old_length
+                end = dense_past_width + chunk_length
+                attention_mask[row, start:end] = 1
+        return input_ids, position_ids, attention_mask
 
     def prefill_chunk(
         self,
@@ -548,7 +718,7 @@ class TorchCausalLMBackend:
         attention_observer: paged_forward.PagedAttentionObserver | None = None,
         logits_capture: list[Any] | None = None,
     ) -> list[tuple[int | None, object]]:
-        """Append one prefill chunk per sequence and return logits when complete.
+        """Append one prefill chunk per sequence and sample on its final chunk.
 
         The optional observer receives each paged attention layer's output.
         """
@@ -557,7 +727,11 @@ class TorchCausalLMBackend:
         batch_size = len(token_chunks)
         chunk_lengths = [len(chunk) for chunk in token_chunks]
         self._validate_prefill_chunk(
-            chunk_lengths, states, prefix_matches, final_chunks, prefill_backend,
+            chunk_lengths,
+            states,
+            prefix_matches,
+            final_chunks,
+            prefill_backend,
         )
         use_paged_prefill = prefill_backend == "triton_paged"
         torch = self.torch
@@ -566,58 +740,28 @@ class TorchCausalLMBackend:
             for row, (chunk, state, match) in enumerate(zip(token_chunks, states, prefix_matches))
         ]
         old_lengths = [table.token_count if table is not None else 0 for table in originals]
+        max_past = max(old_lengths)
 
         with self._execution_scope(), self.kv_cache.manager.reserve_batch(
             zip(originals, chunk_lengths),
         ) as tables:
-            max_past = max(old_lengths, default=0)
-            width = max(chunk_lengths)
-            if use_paged_prefill:
-                self._paged_context = {
-                    "mode": "prefill",
-                    "tables": tables,
-                    "old_lengths": old_lengths,
-                    "query_lengths": chunk_lengths,
-                    "old_lengths_tensor": torch.tensor(
-                        old_lengths, dtype=torch.int32, device=self.device
-                    ),
-                    "query_lengths_tensor": torch.tensor(
-                        chunk_lengths, dtype=torch.int32, device=self.device
-                    ),
-                }
-                if attention_observer is not None:
-                    self._paged_context["attention_observer"] = attention_observer
-                paged_forward.prepare_paged_batch(self, self._paged_context)
-
             past_key_values = None
-            if max_past and not use_paged_prefill:
+            if use_paged_prefill:
+                self._prepare_paged_prefill(tables, old_lengths, chunk_lengths, attention_observer)
+            elif max_past:
                 past_key_values = self._gather_dense_cache(
-                    originals, old_lengths, max_past, pad_left=True,
+                    originals,
+                    old_lengths,
+                    max_past,
+                    pad_left=True,
                 )
 
-            input_ids = torch.full(
-                (batch_size, width), self.tokenizer.pad_token_id,
-                dtype=torch.long, device=self.device,
+            input_ids, position_ids, attention_mask = self._prepare_prefill_inputs(
+                token_chunks,
+                old_lengths,
+                chunk_lengths,
+                dense_past_width=None if use_paged_prefill else max_past,
             )
-            attention_mask = None
-            if not use_paged_prefill:
-                attention_mask = torch.zeros(
-                    (batch_size, max_past + width), dtype=torch.long, device=self.device
-                )
-            position_ids = torch.zeros((batch_size, width), dtype=torch.long,
-                                       device=self.device)
-            for row, (chunk, chunk_length, old_length) in enumerate(
-                zip(token_chunks, chunk_lengths, old_lengths)
-            ):
-                input_ids[row, :chunk_length] = torch.tensor(
-                    chunk, dtype=torch.long, device=self.device
-                )
-                if attention_mask is not None:
-                    attention_mask[row, max_past - old_length:max_past + chunk_length] = 1
-                position_ids[row, :chunk_length] = torch.arange(
-                    old_length, old_length + chunk_length,
-                    dtype=torch.long, device=self.device,
-                )
 
             with torch.inference_mode():
                 output = self.model(
@@ -638,18 +782,25 @@ class TorchCausalLMBackend:
                     zip(tables, old_lengths, chunk_lengths)
                 ):
                     self._write_dense_cache_row(
-                        table, full_cache, row=row, source_start=max_past,
-                        target_start=old_length, length=chunk_length,
+                        table,
+                        full_cache,
+                        row=row,
+                        source_start=max_past,
+                        target_start=old_length,
+                        length=chunk_length,
                     )
             results = []
             for token, final, original, table in zip(next_tokens, final_chunks, originals, tables):
+                # Existing states keep their original tables after the append commits.
                 state = _SequenceState(original if original is not None else table)
                 results.append((int(token) if final else None, state))
             if logits_capture is not None:
                 logits_capture.extend(logits.detach().float().cpu().unbind(dim=0))
         return results
 
-    def decode_step(self, tokens: Sequence[int], states: Sequence[object]) -> list[tuple[int, object, bool]]:
+    def decode_step(
+        self, tokens: Sequence[int], states: Sequence[object]
+    ) -> list[tuple[int, object, bool]]:
         if len(tokens) != len(states):
             raise ValueError("decode state count must match the batch size")
         if not tokens:
@@ -677,7 +828,10 @@ class TorchCausalLMBackend:
         return results
 
     def _decode_step_paged(
-        self, tokens: Sequence[int], tables: list[BlockTable], lengths: list[int],
+        self,
+        tokens: Sequence[int],
+        tables: list[BlockTable],
+        lengths: list[int],
     ) -> list[int]:
         """Replay the batch's CUDA Graph when attention observation is off."""
         if self._decode_graph is not None and self._attention_output_capture is None:
@@ -706,15 +860,26 @@ class TorchCausalLMBackend:
         mask = torch.zeros((len(tokens), width + 1), dtype=torch.long, device=self.device)
         for row, length in enumerate(lengths):
             mask[row, :length] = 1
-            mask[row, width] = 1
+        mask[:, width] = 1
         positions = (mask.cumsum(dim=-1) - 1).clamp_min(0)[:, -1:]
         with torch.inference_mode():
-            output = self.model(input_ids=ids, attention_mask=mask, position_ids=positions,
-                                past_key_values=past_key_values, use_cache=True, return_dict=True)
+            output = self.model(
+                input_ids=ids,
+                attention_mask=mask,
+                position_ids=positions,
+                past_key_values=past_key_values,
+                use_cache=True,
+                return_dict=True,
+            )
         next_tokens = output.logits[:, -1, :].argmax(dim=-1).tolist()
         cache = self._legacy_cache(output.past_key_values)
         for row, (old_length, table) in enumerate(zip(lengths, working)):
             self._write_dense_cache_row(
-                table, cache, row=row, source_start=width, target_start=old_length, length=1,
+                table,
+                cache,
+                row=row,
+                source_start=width,
+                target_start=old_length,
+                length=1,
             )
         return next_tokens
