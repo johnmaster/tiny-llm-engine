@@ -1,1 +1,1 @@
-"""Activation operators."""
+"""Activation operators for gated MLP projections."""

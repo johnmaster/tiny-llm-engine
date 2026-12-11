@@ -1,1 +1,1 @@
-"""Operators for reading and writing KV cache storage."""
+"""CUDA operators for writing projected keys and values into paged storage."""

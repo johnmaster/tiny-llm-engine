@@ -1,1 +1,1 @@
-"""Tensor operations used by the native models."""
+"""Tensor operators for native model inference and paged KV storage."""

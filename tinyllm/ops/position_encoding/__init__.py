@@ -1,1 +1,1 @@
-"""Position-encoding operators."""
+"""Rotary position coefficients and query/key rotation operators."""

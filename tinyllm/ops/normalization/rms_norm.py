@@ -1,7 +1,10 @@
 """Dispatch inference RMSNorm to the native CUDA extension when available."""
+
 from __future__ import annotations
 
 import torch
+
+from ..cuda_kernels import CUDA_FLOAT_DTYPES
 
 
 def rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -10,7 +13,7 @@ def rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor, eps: float) -> t
         hidden_states.is_cuda
         and hidden_states.device == weight.device
         and hidden_states.dtype == weight.dtype
-        and hidden_states.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and hidden_states.dtype in CUDA_FLOAT_DTYPES
         and 1 <= hidden_states.ndim <= 4
         and hidden_states.stride(-1) == 1
         and hidden_states.size(-1) > 0
@@ -23,6 +26,7 @@ def rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor, eps: float) -> t
         if cuda_rms_norm is not None:
             return cuda_rms_norm(hidden_states, weight, eps)
 
-    states = hidden_states.float()
-    states = states * torch.rsqrt(states.square().mean(dim=-1, keepdim=True) + eps)
-    return weight * states.to(hidden_states.dtype)
+    states_fp32 = hidden_states.float()
+    mean_square = states_fp32.square().mean(dim=-1, keepdim=True)
+    states_fp32 = states_fp32 * torch.rsqrt(mean_square + eps)
+    return weight * states_fp32.to(hidden_states.dtype)
