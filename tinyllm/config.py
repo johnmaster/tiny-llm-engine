@@ -1,9 +1,16 @@
-"""Configuration for currently supported engine and scheduler settings."""
+"""Engine settings and validation shared by Python callers and the CLI."""
+
 from dataclasses import dataclass
+
+
+SCHEDULING_POLICIES = ("fcfs", "priority")
+PREFILL_BACKENDS = ("packed", "hf", "triton_paged")
 
 
 @dataclass(frozen=True)
 class EngineConfig:
+    """Batch limits, scheduling policy, and KV cache admission settings."""
+
     max_num_seqs: int = 8
     max_model_len: int = 8192
     max_num_batched_tokens: int = 512
@@ -19,7 +26,7 @@ class EngineConfig:
     scheduling_policy: str = "fcfs"
 
     def __post_init__(self) -> None:
-        if self.scheduling_policy not in ("fcfs", "priority"):
+        if self.scheduling_policy not in SCHEDULING_POLICIES:
             raise ValueError("scheduling_policy must be 'fcfs' or 'priority'")
         if self.max_num_seqs < 1:
             raise ValueError("max_num_seqs must be at least 1")
@@ -31,7 +38,7 @@ class EngineConfig:
             raise ValueError("max_num_batched_tokens must fit one decode token per sequence")
         if self.prefill_chunk_size < 1:
             raise ValueError("prefill_chunk_size must be at least 1")
-        if self.prefill_backend not in ("packed", "hf", "triton_paged"):
+        if self.prefill_backend not in PREFILL_BACKENDS:
             raise ValueError("prefill_backend must be 'packed', 'hf', or 'triton_paged'")
         if self.max_prefix_cache_blocks < 1:
             raise ValueError("max_prefix_cache_blocks must be at least 1")
@@ -39,5 +46,6 @@ class EngineConfig:
             raise ValueError("cache_aware_admission_window cannot be negative")
         if not 0 <= self.cache_aware_admission_threshold <= 1:
             raise ValueError("cache_aware_admission_threshold must be between 0 and 1")
-        if self.kv_admission_watermark_blocks is not None and self.kv_admission_watermark_blocks < 0:
+        watermark = self.kv_admission_watermark_blocks
+        if watermark is not None and watermark < 0:
             raise ValueError("kv_admission_watermark_blocks cannot be negative")
