@@ -1,15 +1,25 @@
 """Public engine API and scheduler worker lifecycle."""
+
 from __future__ import annotations
 from threading import Event, RLock, Thread, current_thread
 
-from ..core import Request, RequestStatus
 from ..config import EngineConfig
+from ..core import Request, RequestStatus
 from ..model_executor.interfaces import ModelBackend
 from ..scheduler import Scheduler
 
 
+_SCHEDULER_POLL_INTERVAL = 0.001
+
+
 class LLMEngine:
-    def __init__(self, backend: ModelBackend, config: EngineConfig | None = None, *, max_num_seqs: int | None = None):
+    def __init__(
+        self,
+        backend: ModelBackend,
+        config: EngineConfig | None = None,
+        *,
+        max_num_seqs: int | None = None,
+    ) -> None:
         self.backend = backend
         if config is not None and max_num_seqs is not None:
             raise ValueError("pass either config or max_num_seqs, not both")
@@ -44,7 +54,7 @@ class LLMEngine:
     def _loop(self) -> None:
         while not self._stop.is_set():
             self._scheduler.step()
-            self._stop.wait(0.001)
+            self._stop.wait(_SCHEDULER_POLL_INTERVAL)
 
     def wait(self, req: Request, timeout: float | None = None) -> bool:
         """Wait until a submitted request reaches a terminal state."""
@@ -63,6 +73,7 @@ class LLMEngine:
         self._scheduler.clear_prefix_cache()
 
     def shutdown(self) -> None:
+        """Stop accepting requests and wait for in-flight work before releasing KV storage."""
         with self._lifecycle_lock:
             thread = self._thread
             if thread is current_thread():
@@ -80,21 +91,25 @@ class LLMEngine:
             self._shutdown_complete.wait()
             return
         try:
+            self._release_resources()
+        finally:
+            self._shutdown_complete.set()
+
+    def _release_resources(self) -> None:
+        """Release request state, cached prefixes, and backend storage in order."""
+        try:
             self._scheduler.finish_shutdown()
         finally:
             try:
                 self._scheduler.clear_prefix_cache()
             finally:
-                try:
-                    release_cache = getattr(
-                        self.backend, "release_kv_cache_storage", None
-                    )
-                    if release_cache is not None:
-                        release_cache()
-                finally:
-                    self._shutdown_complete.set()
+                release_cache = getattr(self.backend, "release_kv_cache_storage", None)
+                if release_cache is not None:
+                    release_cache()
 
-    def generate(self, prompt: str, max_tokens: int = 32, timeout: float = 300, *, priority: int = 0) -> Request:
+    def generate(
+        self, prompt: str, max_tokens: int = 32, timeout: float = 300, *, priority: int = 0
+    ) -> Request:
         req = self.submit(prompt, max_tokens, priority=priority)
         if not self.wait(req, timeout):
             self.cancel(req)

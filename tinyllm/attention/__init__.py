@@ -1,1 +1,1 @@
-"""Attention-kernel integration points; kernels are not implemented yet."""
+"""Dense FlashAttention and paged Triton attention for model execution."""

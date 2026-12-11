@@ -1,4 +1,5 @@
 """Request data shared by the engine and scheduler."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -9,14 +10,16 @@ from typing import Any
 
 from .request_status import RequestStatus
 
-_ids = count(1)
+_request_ids = count(1)
 
 
 @dataclass
 class Request:
+    """Track a prompt and its generated tokens through scheduling and execution."""
+
     prompt: str
     max_tokens: int
-    request_id: str = field(default_factory=lambda: f"req-{next(_ids)}")
+    request_id: str = field(default_factory=lambda: f"req-{next(_request_ids)}")
     prompt_tokens: Sequence[int] = field(default_factory=list)
     output_tokens: list[int] = field(default_factory=list)
     prefix_cached_tokens: int = 0
@@ -44,7 +47,10 @@ class Request:
         return min(self.num_computed_tokens, len(self.prompt_tokens))
 
     def token_slice(self, start: int, end: int) -> list[int]:
+        """Read a token range across the prompt and generated output."""
         prompt_length = len(self.prompt_tokens)
+        output_start = max(0, start - prompt_length)
+        output_end = max(0, end - prompt_length)
         tokens = list(self.prompt_tokens[start:end])
-        tokens.extend(self.output_tokens[max(0, start - prompt_length):max(0, end - prompt_length)])
+        tokens.extend(self.output_tokens[output_start:output_end])
         return tokens
