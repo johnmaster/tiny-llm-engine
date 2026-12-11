@@ -1,125 +1,55 @@
 # tiny-llm-engine
-A lightweight LLM inference engine built from scratch.
 
-Prefix caching is enabled by default for backends with a paged KV cache. Use
-`--disable-prefix-caching` on the CLI or `EngineConfig(enable_prefix_caching=False)`
-in Python to turn it off.
+A lightweight LLM inference engine with continuous batching, paged KV storage, and prefix caching.
 
-Request admission defaults to FCFS. Set `--cache-aware-admission-window N`
-to prefer requests with cached prefixes among the first `N` waiting requests.
-Reordering starts at 50% KV pool usage by default. Set
-`--cache-aware-admission-threshold 0` to apply it at any usage level.
+## Quick start
 
-Set `--scheduling-policy priority` or `EngineConfig(scheduling_policy="priority")`
-to order waiting requests by priority, then arrival. Pass `--priority` on the CLI
-or `priority=` to `Engine.submit()` or `Engine.generate()`. Smaller numbers have
-higher priority. Under KV pressure the lowest-priority running request is
-preempted and returns to the waiting queue with its original priority. It keeps
-its generated tokens and reuses any cached prefix when rebuilding KV. With FCFS,
-the last admitted running request is preempted and returns to the queue head.
+Run the mock backend without a model, or list all CLI options.
 
-By default, the scheduler plans the next step's token quotas for running requests
-while the backend executes the current batch. It validates those quotas against
-execution results before checking KV capacity and admitting waiting requests.
-Use `--no-async-scheduling` or `EngineConfig(async_scheduling=False)` to turn off
-planning ahead.
+```bash
+python -m tinyllm --prompt "Hello" --max-tokens 32
+python -m tinyllm --help
+```
 
-Each step gives ready decode requests token budget first. Running prefill chunks
-and newly admitted requests use the remaining budget in the same batch.
+## Run on a GPU server
 
-The default `--prefill-backend packed` sends native Qwen3 a flat array of valid
-tokens and positions. Each request retains its own causal attention and paged KV
-history. Prefill on other model implementations uses the Hugging Face path. Select
-`--prefill-backend hf` for dense Hugging Face prefill or `triton_paged` for the
-padded Triton prefill path.
+Activate the CUDA PyTorch environment you will use for inference. Install the CUDA toolkit
+(`nvcc`) and Ninja, then run from the repository root.
 
-`EngineConfig.max_prefix_cache_blocks` (default 256) limits the number of
-physical KV blocks indexed by the prefix cache. It previously limited the
-number of blocks for which the cache itself held a reference. The index now
-counts both idle blocks and blocks still held by running requests.
+```bash
+bash scripts/prepare_gpu.sh
+bash scripts/prepare_gpu.sh --test -- --model /path/to/model --prompt "Hello" --max-tokens 32
+```
 
-When an insertion exceeds this limit, the engine removes hash mappings for idle
-blocks first. If that leaves the index over its limit, it can also remove
-mappings for blocks held by other running requests. Those requests keep their
-KV data and can continue decoding. Later requests can lose prefix hits, including
-hits on deeper blocks if lookup stops at a removed prefix. To avoid evictions
-caused by this index limit, set it to at least the backend's KV block pool size
-(`backend.kv_cache.manager.num_blocks` for the PyTorch backend).
+The first command builds the CUDA extension. The second also tests the kernels on a
+visible GPU and runs inference. `--model` accepts a Hugging Face model ID or a local
+checkpoint path.
 
-`EngineConfig.scheduler_reserve_full_isl` defaults to `True` and checks whether
-all currently known input tokens fit in the KV pool when admitting a request.
-Only the blocks needed for the current chunk count against the scheduling
-budget. Set it to `False` to admit a request as soon as its current chunk fits.
+For an offline build, set `TORCH_CUDA_ARCH_LIST` to the target GPU's compute capability.
+Rebuild when the CUDA sources, target architecture, or PyTorch environment changes.
 
-## Tests
+With native Qwen3, default RoPE, and Triton, add `--cuda-graph-decode` to enable CUDA Graph
+replay. The attention summary reports the replay count.
 
-- `tests/unit/` covers scheduler and KV cache behavior.
-- `tests/integration/` covers Qwen3 checkpoint loading and backend inference.
-- `tests/kernels/` covers operators and paged attention correctness.
-- `tests/e2e/` contains engine validation scripts that use a model checkpoint.
+## Scheduling and cache settings
 
-Run the `unittest` suite from the repository root.
+Each iteration schedules ready decode tokens first, then uses the remaining budget for prefill.
+
+| Setting | Default and controls |
+| --- | --- |
+| Admission order | FCFS. Use `--scheduling-policy priority` and `--priority` to schedule smaller priority values first. |
+| Cache-aware admission | Use `--cache-aware-admission-window N` to favor prefix hits within the first N waiting requests under FCFS. The default KV usage threshold is 50%. |
+| Prefix caching | Enabled for paged KV backends. `--disable-prefix-caching` turns it off. `--max-prefix-cache-blocks` caps the index at 256 blocks by default. |
+| Async scheduling | Enabled. Use `--no-async-scheduling` to disable planning during backend execution. |
+| Prefill | `packed` for native Qwen3 and dense prefill for other models. Use `--prefill-backend hf` or `--prefill-backend triton_paged` to choose explicitly. |
+| Full-input admission | Python's `EngineConfig.scheduler_reserve_full_isl` checks whether all known input tokens fit before admission. Set it to `False` to admit by current chunk size. |
+
+## Tests and benchmarks
 
 ```bash
 python -m unittest discover -s tests -t . -v
+python -m benchmarks.benchmark_prefill --model /path/to/model
 ```
 
-## Build the CUDA C++ kernels
-
-From the repository root, use the same CUDA PyTorch environment that will run
-inference. The build requires the CUDA toolkit (`nvcc`) and Ninja.
-
-```bash
-python -m tinyllm.ops.build_cuda_kernels
-python -m unittest discover -s tests/kernels -t . -v
-```
-
-The builder discovers `.cu` files recursively under `tinyllm/ops/` and compiles
-them into `build/cuda/torch-<version>/tinyllm_cuda_kernels.so`. Group sources by
-operator family, such as RMSNorm in `normalization/`, RoPE in
-`position_encoding/`, SiLU gating in `activation/`, and paged KV writes in
-`kv_cache/`. CUDA source filenames must be unique. Each new operator can
-register a schema under `tinyllm_cuda` using `TORCH_LIBRARY_FRAGMENT` and a CUDA
-implementation using `TORCH_LIBRARY_IMPL`.
-With a visible GPU, the build targets its CUDA architecture by default. For
-an offline build, set `TORCH_CUDA_ARCH_LIST` to the target capability, such
-as `8.0` for an Ampere A100. Rebuild after changing the CUDA source or switching
-the target GPU architecture or PyTorch environment.
-
-Native Qwen3 and the paged CUDA backend load the shared library at startup.
-Paged prefill and decode use `reshape_and_cache` to write K and V for the
-whole batch in each attention layer. CPU inference and CUDA runs without
-the library use the PyTorch implementations. Non-default RoPE coefficients
-are still generated by Transformers.
-
-## CUDA Graph decode
-
-Enable CUDA Graph replay for paged decode with native Qwen3 and default RoPE.
-Build the CUDA kernels first and use a CUDA environment with Triton.
-
-```bash
-python -m tinyllm --model <model> --cuda-graph-decode --max-tokens 32
-```
-
-Decode uses the smallest batch-size bucket that fits, with power-of-two sizes
-up through `--max-num-seqs` and a final bucket at that limit. Each bucket warms
-up and captures on its first use, with all rows masked during warmup. Replay
-updates the token and KV metadata, masks unused rows, and returns only the
-active rows. If capture runs out of memory, that bucket uses eager decode.
-The attention summary reports the replay count. In Python, pass
-`enable_cuda_graph_decode=True` to `TorchCausalLMBackend`.
-
-## GPU validation and benchmarks
-
-Run these commands from the repository root. Replace `<model>` with a compatible
-Hugging Face model ID or local model path.
-
-| Area | Command |
-| --- | --- |
-| Paged prefill correctness | `python -m tests.kernels.attention.compare_paged_prefill --model <model>` |
-| Paged decode correctness | `python -m tests.kernels.attention.compare_paged_decode --model <model>` |
-| CUDA Graph decode correctness | `python -m unittest tests.integration.test_qwen3_checkpoint.Qwen3CheckpointTest.test_cuda_graph_decode_matches_eager_across_page_boundaries -v` |
-| Chunked prefill and request interleaving | `python -m tests.e2e.verify_chunked_prefill --model <model>` |
-| Prefix cache reuse | `python -m tests.e2e.verify_prefix_cache --model <model>` |
-| Scheduler and KV page reuse | `python -m tests.e2e.verify_scheduler_churn --model <model>` |
-| Prefill performance | `python -m benchmarks.benchmark_prefill --model <model>` |
+See [model-based validation scripts](tests/e2e/) for chunked prefill, prefix reuse, and
+scheduler churn, and [GPU attention checks](tests/kernels/attention/) for prefill and decode.
