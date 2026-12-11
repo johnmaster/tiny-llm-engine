@@ -1,4 +1,5 @@
 """Exercise KV capacity admission using the real block allocator on CPU."""
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase
@@ -136,6 +137,42 @@ class SchedulerAdmissionTest(TestCase):
         self.assertEqual(long.output_tokens, [])
         self.assertEqual(short.state.block_table.token_count, 2)
         self.assertEqual(long.state.block_table.token_count, 2)
+
+    def test_running_prefills_leave_token_budget_for_a_later_decode(self):
+        for async_scheduling in (False, True):
+            with self.subTest(async_scheduling=async_scheduling):
+                backend = _BlockBackend(num_blocks=16)
+                config = EngineConfig(
+                    max_num_seqs=3, max_num_batched_tokens=4, prefill_chunk_size=2,
+                    async_scheduling=async_scheduling,
+                )
+                scheduler = Scheduler(backend, config)
+                self.addCleanup(scheduler.finish_shutdown)
+                first = scheduler.add_request("abcdefgh", max_tokens=1)
+                second = scheduler.add_request("ijklmnop", max_tokens=1)
+                decode = scheduler.add_request("z", max_tokens=3)
+
+                # Give the initial batch room to admit all three requests in this order.
+                with patch.object(scheduler, "config", replace(config, max_num_batched_tokens=5)):
+                    scheduler.step()
+                self.assertEqual((first.num_computed_tokens, second.num_computed_tokens, decode.output_tokens),
+                                 (2, 2, [1]))
+
+                with patch.object(backend, "execute_batch", wraps=backend.execute_batch) as execute:
+                    scheduler.step()
+                execute.assert_called_once()
+                rows = execute.call_args.args[0]
+                self.assertEqual([len(row.tokens) for row in rows], [2, 1, 1])
+                self.assertTrue(rows[-1].decode)
+                self.assertEqual(decode.output_tokens, [1, 1])
+
+                with patch.object(scheduler, "_num_tokens_to_schedule",
+                                  wraps=scheduler._num_tokens_to_schedule) as quota:
+                    scheduler.step()
+                    if async_scheduling:
+                        quota.assert_not_called()
+                self.assertEqual((first.num_computed_tokens, second.num_computed_tokens), (6, 4))
+                self.assertEqual((decode.status, decode.output_tokens), ("finished", [1, 1, 1]))
 
     def test_computed_generated_tokens_extend_the_reusable_prefix(self):
         scheduler = Scheduler(_BlockBackend(num_blocks=3))

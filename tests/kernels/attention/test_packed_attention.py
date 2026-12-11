@@ -10,13 +10,14 @@ from tinyllm.attention.triton_paged import paged_packed_attention, triton
 class PackedAttentionTest(TestCase):
     @skipUnless(torch.cuda.is_available() and triton is not None, "requires CUDA and Triton")
     def test_packed_query_tiles_match_per_request_attention(self):
-        self.check_packed_attention("cuda")
+        for query_lengths in ([2, 19, 2], [1, 19, 1], [1, 1, 1]):
+            with self.subTest(query_lengths=query_lengths):
+                self.check_packed_attention("cuda", query_lengths)
 
-    def check_packed_attention(self, device):
+    def check_packed_attention(self, device, query_lengths):
         block_size, head_dim, block_m = 16, 32, 16
         scale = head_dim ** -0.5
         old_lengths = [15, 50, 17]
-        query_lengths = [2, 19, 1]
         starts = list(accumulate(query_lengths, initial=0))
         page_ids = [[6, 1], [9, 4, 3, 0, 12], [8, 2, 10, 5, 7]]
         generator = torch.Generator(device=device).manual_seed(7)
@@ -25,13 +26,18 @@ class PackedAttentionTest(TestCase):
         values = torch.randn(keys.shape, device=device, dtype=keys.dtype, generator=generator)
         page_table = torch.tensor([row + [0] * (5 - len(row)) for row in page_ids],
                                   device=device, dtype=torch.int32)
-        tiles = [(row, start) for row, count in enumerate(query_lengths) for start in range(0, count, block_m)]
+        tiles = [(row, start) for row, count in enumerate(query_lengths) if count > 1
+                 for start in range(0, count, block_m)]
+        decode_rows = [row for row, count in enumerate(query_lengths) if count == 1]
+        lengths = [old + count for old, count in zip(old_lengths, query_lengths)]
         actual = paged_packed_attention(
             query, keys, values, page_table,
             torch.tensor(old_lengths, device=device, dtype=torch.int32),
             torch.tensor(starts, device=device, dtype=torch.int32),
-            torch.tensor(tiles, device=device, dtype=torch.int32),
+            torch.tensor(tiles, device=device, dtype=torch.int32) if tiles else None,
             scale, block_m=block_m, block_n=64,
+            decode_rows=torch.tensor(decode_rows, device=device, dtype=torch.int32) if decode_rows else None,
+            lengths=torch.tensor(lengths, device=device, dtype=torch.int32),
         )
 
         expected = []

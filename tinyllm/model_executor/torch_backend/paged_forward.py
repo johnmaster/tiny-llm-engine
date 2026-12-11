@@ -78,11 +78,18 @@ def prepare_packed_batch(
     }
     prepare_paged_batch(backend, context)
     if device.type == "cuda" and triton is not None:
-        tiles = [(row, start) for row, count in enumerate(query_lengths)
-                 for start in range(0, count, backend.paged_prefill_block_m)]
-        context["tiles"] = torch.tensor(tiles, dtype=torch.int32, device=device)
+        decode_rows = []
+        tiles = []
+        for row, count in enumerate(query_lengths):
+            if count == 1:
+                decode_rows.append(row)
+            else:
+                tiles.extend((row, start) for start in range(0, count, backend.paged_prefill_block_m))
+        context["decode_rows"] = torch.tensor(decode_rows, dtype=torch.int32, device=device) if decode_rows else None
+        context["tiles"] = torch.tensor(tiles, dtype=torch.int32, device=device) if tiles else None
         context["query_start_loc_tensor"] = torch.tensor(query_start_loc, dtype=torch.int32, device=device)
-        context["old_lengths_tensor"] = torch.tensor(old_lengths, dtype=torch.int32, device=device)
+        if tiles:
+            context["old_lengths_tensor"] = torch.tensor(old_lengths, dtype=torch.int32, device=device)
     return context
 
 
@@ -123,12 +130,16 @@ def _packed_attention_forward(
             backend._paged_attention_calls[layer_idx] += 1
         return output
     if "tiles" in context:
+        tiles = context["tiles"]
+        decode_rows = context["decode_rows"]
         output = paged_packed_attention(
-            query, key_pages, value_pages, context["page_table"], context["old_lengths_tensor"],
-            context["query_start_loc_tensor"], context["tiles"], scale,
+            query, key_pages, value_pages, context["page_table"], context.get("old_lengths_tensor"),
+            context["query_start_loc_tensor"], tiles, scale,
             block_m=backend.paged_prefill_block_m, block_n=backend.paged_prefill_block_n,
+            decode_rows=decode_rows, lengths=context["lengths"],
         )
-        backend._paged_prefill_calls[layer_idx] += 1
+        backend._paged_attention_calls[layer_idx] += int(decode_rows is not None)
+        backend._paged_prefill_calls[layer_idx] += int(tiles is not None)
         return output
 
     # The reference path gathers only a single request at a time.

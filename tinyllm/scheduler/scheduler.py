@@ -208,7 +208,7 @@ class Scheduler:
             self._running = [r for r in self._running if r.status == RequestStatus.RUNNING]
 
     def _schedule_running(self) -> tuple[dict[str, int], int, int, bool]:
-        """Plan running requests in queue order and free pages before execution."""
+        """Plan ready decodes before other running work and budget the KV pages."""
         manager = self._kv_manager
         next_plan = self._next_running_plan
         self._next_running_plan = {}
@@ -216,9 +216,14 @@ class Scheduler:
         token_budget = self.config.max_num_batched_tokens
         reserved = 0
         preempted = False
-        index = 0
-        while index < len(self._running) and token_budget:
-            req = self._running[index]
+        pending = deque(sorted(self._running, key=lambda req: not self._ready_to_decode(
+            req, req.num_computed_tokens, req.num_tokens,
+        )))
+        while pending and token_budget:
+            req = pending[0]
+            if req.status != RequestStatus.RUNNING:
+                pending.popleft()
+                continue
             row = next_plan.get(req.request_id)
             if (
                 row is not None
@@ -231,20 +236,22 @@ class Scheduler:
             else:
                 count = self._num_tokens_to_schedule(req, req.num_computed_tokens, token_budget)
             if not count:
-                index += 1
+                pending.popleft()
                 continue
             try:
                 blocks = self._append_blocks(req, count)
             except ValueError as exc:
-                del self._running[index]
+                self._running.remove(req)
                 self._fail_requests([req], exc)
+                pending.popleft()
                 continue
             if manager is not None and reserved + blocks > manager.free_blocks:
                 victim_index = len(self._running) - 1
                 if self.config.scheduling_policy == "priority":
                     victim_index = max(range(len(self._running)), key=lambda i: self._priority_key(self._running[i]))
                 victim = self._running.pop(victim_index)
-                # A priority victim may already be in this round's plan.
+                # Victim selection still uses the running queue, so a victim
+                # may already have a decode in this round's plan.
                 token_budget += scheduled.pop(victim.request_id, 0)
                 self._preemption_count += 1
                 preempted = True
@@ -252,16 +259,14 @@ class Scheduler:
                     self._enqueue_waiting(victim)
                 if victim is req:
                     break
-                if victim_index < index:
-                    index -= 1
                 # A victim may have been an owner of a shared partial tail.
                 reserved = sum(self._append_blocks(row, scheduled[row.request_id])
-                               for row in self._running[:index] if row.request_id in scheduled)
+                               for row in self._running if row.request_id in scheduled)
                 continue
             scheduled[req.request_id] = count
             token_budget -= count
             reserved += blocks
-            index += 1
+            pending.popleft()
         return scheduled, token_budget, reserved, preempted
 
     def _plan_next_running(self, scheduled: dict[str, int]) -> dict[str, _PlannedRow]:
@@ -269,9 +274,8 @@ class Scheduler:
         plan: dict[str, _PlannedRow] = {}
         budget = self.config.max_num_batched_tokens
         with self._lock:
+            ranges: list[tuple[Request, int, int]] = []
             for req in self._running:
-                if not budget:
-                    break
                 if req.status != RequestStatus.RUNNING:
                     continue
                 total = req.num_tokens
@@ -282,11 +286,22 @@ class Scheduler:
                         continue
                     # The sampled ID arrives after execution. Its slot is known now.
                     total += 1
+                ranges.append((req, computed, total))
+
+            ranges.sort(key=lambda row: not self._ready_to_decode(*row))
+            for req, computed, total in ranges:
+                if not budget:
+                    break
                 limit = self._chunk_limit(req)
                 count = min(total - computed, limit, budget)
                 plan[req.request_id] = _PlannedRow(computed, total, limit, budget, count)
                 budget -= count
         return plan
+
+    @staticmethod
+    def _ready_to_decode(req: Request, computed: int, total: int) -> bool:
+        """Identify a request that has finished its prompt and can advance one token."""
+        return computed >= len(req.prompt_tokens) and total - computed == 1
 
     def _append_blocks(self, req: Request, count: int) -> int:
         manager = self._kv_manager

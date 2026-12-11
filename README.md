@@ -24,6 +24,9 @@ execution results before checking KV capacity and admitting waiting requests.
 Use `--no-async-scheduling` or `EngineConfig(async_scheduling=False)` to turn off
 planning ahead.
 
+Each step gives ready decode requests token budget first. Running prefill chunks
+and newly admitted requests use the remaining budget in the same batch.
+
 The default `--prefill-backend packed` sends native Qwen3 a flat array of valid
 tokens and positions. Each request retains its own causal attention and paged KV
 history. Prefill on other model implementations uses the Hugging Face path. Select
