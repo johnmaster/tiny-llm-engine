@@ -1,1 +1,1 @@
-"""Native causal language model implementations."""
+"""Native PyTorch implementations of causal language models."""

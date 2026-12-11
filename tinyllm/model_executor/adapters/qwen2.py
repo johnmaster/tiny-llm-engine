@@ -1,4 +1,5 @@
 """Transformers Qwen2/Qwen2.5 attention adapter for paged KV execution."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -12,28 +13,23 @@ class Qwen2Adapter(ModelAdapter):
     name = "qwen2"
 
     def find_attention_modules(self, model: Any) -> list[tuple[str, Any]]:
-        modules = [
-            (name, module)
-            for name, module in model.named_modules()
-            if name.endswith(".self_attn")
-            and module.__class__.__name__ == "Qwen2Attention"
-            and hasattr(module, "config")
-        ]
+        modules = self._find_attention_by_class(model, "Qwen2Attention")
         if not modules:
             raise RuntimeError(
                 "Qwen2 config was detected, but no compatible Qwen2Attention layers were found"
             )
         return modules
 
-    def project_qkv(self, backend: Any, module: Any, hidden_states: Any,
-                    kwargs: dict[str, Any]) -> tuple[Any, Any, Any]:
+    def project_qkv(
+        self, backend: Any, module: Any, hidden_states: Any, kwargs: dict[str, Any]
+    ) -> tuple[Any, Any, Any]:
         from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
         batch_size, query_length, _ = hidden_states.shape
-        hidden_shape = (batch_size, query_length, -1, module.head_dim)
-        query = module.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        key = module.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        value = module.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        head_shape = (batch_size, query_length, -1, module.head_dim)
+        query = module.q_proj(hidden_states).view(head_shape).transpose(1, 2)
+        key = module.k_proj(hidden_states).view(head_shape).transpose(1, 2)
+        value = module.v_proj(hidden_states).view(head_shape).transpose(1, 2)
 
         position_embeddings = kwargs.get("position_embeddings")
         if position_embeddings is None:

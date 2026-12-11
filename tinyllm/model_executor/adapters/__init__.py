@@ -1,4 +1,5 @@
-"""Model architecture implementations for the inference backend."""
+"""Architecture adapters and registration for paged attention."""
+
 from .base import ModelAdapter
 from .registry import (
     register_model_adapter,

@@ -604,9 +604,8 @@ class TorchCausalLMBackend:
         with self._execution_scope(), self.kv_cache.manager.reserve_batch(
             zip(originals, query_lengths),
         ) as tables, torch.inference_mode():
-            self._paged_context = paged_forward.prepare_packed_batch(
-                self, tables, old_lengths, query_lengths
-            )
+            context = paged_forward.prepare_packed_batch(self, tables, old_lengths, query_lengths)
+            self._paged_context = context
             input_ids = torch.tensor(
                 list(chain.from_iterable(row.tokens for row in rows)),
                 dtype=torch.long,
@@ -618,7 +617,7 @@ class TorchCausalLMBackend:
                 )
             )
             position_ids = torch.tensor(positions, dtype=torch.long, device=device)
-            ends = self._paged_context["query_start_loc"][1:]
+            ends = context["query_start_loc"][1:]
             sampled_positions = [end - 1 for row, end in zip(rows, ends) if row.sample]
             logits_indices = torch.tensor(sampled_positions, dtype=torch.long, device=device)
             result = self.model(
@@ -640,29 +639,6 @@ class TorchCausalLMBackend:
                     (token, state, token is not None and is_eos_token(token, self.eos_token_id))
                 )
         return outputs
-
-    def _prepare_paged_prefill(
-        self,
-        tables: list[BlockTable],
-        old_lengths: list[int],
-        chunk_lengths: list[int],
-        attention_observer: paged_forward.PagedAttentionObserver | None,
-    ) -> None:
-        torch = self.torch
-        context: dict[str, Any] = {
-            "mode": "prefill",
-            "tables": tables,
-            "old_lengths": old_lengths,
-            "query_lengths": chunk_lengths,
-            "old_lengths_tensor": torch.tensor(old_lengths, dtype=torch.int32, device=self.device),
-            "query_lengths_tensor": torch.tensor(
-                chunk_lengths, dtype=torch.int32, device=self.device
-            ),
-        }
-        if attention_observer is not None:
-            context["attention_observer"] = attention_observer
-        self._paged_context = context
-        paged_forward.prepare_paged_batch(self, context)
 
     def _prepare_prefill_inputs(
         self,
@@ -747,7 +723,13 @@ class TorchCausalLMBackend:
         ) as tables:
             past_key_values = None
             if use_paged_prefill:
-                self._prepare_paged_prefill(tables, old_lengths, chunk_lengths, attention_observer)
+                self._paged_context = paged_forward.prepare_padded_prefill(
+                    self,
+                    tables,
+                    old_lengths,
+                    chunk_lengths,
+                    attention_observer,
+                )
             elif max_past:
                 past_key_values = self._gather_dense_cache(
                     originals,

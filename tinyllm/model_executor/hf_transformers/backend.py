@@ -1,4 +1,4 @@
-"""Compatibility imports for the original backend module."""
+"""Expose the original HuggingFaceBackend name for the PyTorch backend."""
 
 from ..torch_backend import TorchCausalLMBackend
 

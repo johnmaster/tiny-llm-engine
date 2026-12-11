@@ -1,4 +1,5 @@
 """Architecture registry for model-specific inference implementations."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -21,10 +22,10 @@ def register_model_adapter(adapter_type: type[ModelAdapter]) -> None:
 def resolve_model_adapter(config: Any) -> ModelAdapter | None:
     """Resolve by HF architecture name first, then by model_type as fallback."""
     architectures = tuple(getattr(config, "architectures", None) or ())
-    model_type = getattr(config, "model_type", None)
     for adapter_type in _ADAPTERS:
         if any(name in adapter_type.architectures for name in architectures):
             return adapter_type()
+    model_type = getattr(config, "model_type", None)
     for adapter_type in _ADAPTERS:
         if model_type in adapter_type.model_types:
             return adapter_type()

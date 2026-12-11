@@ -1,4 +1,5 @@
 """Paged KV attention adapter for native and Transformers Qwen3."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -12,21 +13,16 @@ class Qwen3Adapter(ModelAdapter):
     name = "qwen3"
 
     def find_attention_modules(self, model: Any) -> list[tuple[str, Any]]:
-        modules = [
-            (name, module)
-            for name, module in model.named_modules()
-            if name.endswith(".self_attn")
-            and module.__class__.__name__ == "Qwen3Attention"
-            and hasattr(module, "config")
-        ]
+        modules = self._find_attention_by_class(model, "Qwen3Attention")
         if not modules:
             raise RuntimeError(
                 "Qwen3 config was detected, but no compatible Qwen3Attention layers were found"
             )
         return modules
 
-    def project_qkv(self, backend: Any, module: Any, hidden_states: Any,
-                    kwargs: dict[str, Any]) -> tuple[Any, Any, Any]:
+    def project_qkv(
+        self, backend: Any, module: Any, hidden_states: Any, kwargs: dict[str, Any]
+    ) -> tuple[Any, Any, Any]:
         from ..models.qwen3 import Qwen3Attention, prepare_qwen3_qkv
 
         position_embeddings = kwargs.get("position_embeddings")

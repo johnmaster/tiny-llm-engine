@@ -1,4 +1,4 @@
-"""Compatibility imports for the original backend package."""
+"""Legacy Hugging Face backend imports."""
 
 from .backend import HuggingFaceBackend, TorchCausalLMBackend
 

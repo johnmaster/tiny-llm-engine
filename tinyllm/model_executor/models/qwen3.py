@@ -1,4 +1,5 @@
 """TinyLLM's Qwen3 decoder and checkpoint loading entry point."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -10,7 +11,11 @@ from transformers import DynamicCache
 from transformers.activations import ACT2FN
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from ...attention.flash_attention4 import FlashAttention4Layout, flash_attention4, load_flash_attention4
+from ...attention.flash_attention4 import (
+    FlashAttention4Layout,
+    flash_attention4,
+    load_flash_attention4,
+)
 from ...ops.activation.silu_and_mul import silu_and_mul
 from ...ops.cuda_kernels import load_cuda_kernels
 from ...ops.normalization.rms_norm import rms_norm
@@ -19,7 +24,7 @@ from ..safetensors_checkpoint import SafetensorsCheckpoint
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, size: int, eps: float):
+    def __init__(self, size: int, eps: float) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(size))
         self.eps = eps
@@ -29,13 +34,15 @@ class RMSNorm(nn.Module):
 
 
 class RotaryEmbedding(nn.Module):
-    def __init__(self, head_dim: int, theta: float, device: torch.device):
+    def __init__(self, head_dim: int, theta: float, device: torch.device) -> None:
         super().__init__()
         exponents = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim
-        self.register_buffer("inv_freq", 1.0 / (theta ** exponents), persistent=False)
+        self.register_buffer("inv_freq", 1.0 / (theta**exponents), persistent=False)
 
     def forward(
-        self, hidden_states: torch.Tensor, position_ids: torch.Tensor,
+        self,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return rotary_cos_sin(position_ids, self.inv_freq, hidden_states.dtype)
 
@@ -69,32 +76,38 @@ def prepare_qwen3_qkv(
 
 
 class Qwen3Attention(nn.Module):
-    def __init__(self, config: Any, layer_idx: int):
+    def __init__(self, config: Any, layer_idx: int) -> None:
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
         self.head_dim = config.head_dim
-        self.scaling = self.head_dim ** -0.5
+        self.scaling = self.head_dim**-0.5
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
         self.is_causal = True
         query_size = config.num_attention_heads * self.head_dim
         kv_size = config.num_key_value_heads * self.head_dim
         self.qkv_sizes = (query_size, kv_size, kv_size)
-        self.qkv_proj = nn.Linear(config.hidden_size, sum(self.qkv_sizes), bias=config.attention_bias)
+        self.qkv_proj = nn.Linear(
+            config.hidden_size, sum(self.qkv_sizes), bias=config.attention_bias
+        )
         self.o_proj = nn.Linear(query_size, config.hidden_size, bias=config.attention_bias)
         self.q_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
 
     def project_qkv(
-        self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         query, key, value = self.qkv_proj(hidden_states).split(self.qkv_sizes, dim=-1)
-        if hidden_states.ndim == 2:
-            query, key, value = prepare_qwen3_qkv(
-                self, query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0), position_embeddings,
-            )
-            return (query[0].transpose(0, 1), key[0].transpose(0, 1), value[0].transpose(0, 1))
-        return prepare_qwen3_qkv(self, query, key, value, position_embeddings)
+        packed = hidden_states.ndim == 2
+        if packed:
+            query, key, value = query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0)
+        query, key, value = prepare_qwen3_qkv(self, query, key, value, position_embeddings)
+        if packed:
+            # The paged kernels expect [tokens, heads, dim] for packed input.
+            return query[0].transpose(0, 1), key[0].transpose(0, 1), value[0].transpose(0, 1)
+        return query, key, value
 
     def forward(
         self,
@@ -114,7 +127,9 @@ class Qwen3Attention(nn.Module):
 
         implementation = self.config._attn_implementation
         if implementation == "flash_attention_4":
-            output = flash_attention4(query, key, value, flash_attention4_layout, scale=self.scaling)
+            output = flash_attention4(
+                query, key, value, flash_attention4_layout, scale=self.scaling
+            )
         elif implementation == "eager":
             key = key.repeat_interleave(self.num_key_value_groups, dim=1)
             value = value.repeat_interleave(self.num_key_value_groups, dim=1)
@@ -125,14 +140,20 @@ class Qwen3Attention(nn.Module):
             output = (probabilities @ value).transpose(1, 2)
         else:
             output, _ = ALL_ATTENTION_FUNCTIONS[implementation](
-                self, query, key, value, attention_mask, dropout=0.0,
-                scaling=self.scaling, is_causal=is_causal,
+                self,
+                query,
+                key,
+                value,
+                attention_mask,
+                dropout=0.0,
+                scaling=self.scaling,
+                is_causal=is_causal,
             )
         return self.o_proj(output.reshape(*hidden_states.shape[:2], -1)), None
 
 
 class Qwen3MLP(nn.Module):
-    def __init__(self, config: Any):
+    def __init__(self, config: Any) -> None:
         super().__init__()
         self.gate_up_proj = nn.Linear(config.hidden_size, 2 * config.intermediate_size, bias=False)
         self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
@@ -148,7 +169,7 @@ class Qwen3MLP(nn.Module):
 
 
 class Qwen3DecoderLayer(nn.Module):
-    def __init__(self, config: Any, layer_idx: int):
+    def __init__(self, config: Any, layer_idx: int) -> None:
         super().__init__()
         self.self_attn = Qwen3Attention(config, layer_idx)
         self.mlp = Qwen3MLP(config)
@@ -156,13 +177,15 @@ class Qwen3DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
     def forward(self, hidden_states: torch.Tensor, **attention_inputs: Any) -> torch.Tensor:
-        attention_output, _ = self.self_attn(self.input_layernorm(hidden_states), **attention_inputs)
+        attention_output, _ = self.self_attn(
+            self.input_layernorm(hidden_states), **attention_inputs
+        )
         hidden_states = hidden_states + attention_output
         return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
 
 
 class Qwen3Model(nn.Module):
-    def __init__(self, config: Any, device: torch.device):
+    def __init__(self, config: Any, device: torch.device) -> None:
         super().__init__()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
         self.layers = nn.ModuleList(
@@ -172,17 +195,23 @@ class Qwen3Model(nn.Module):
         self.rotary_emb = rotary_embedding(config, device)
 
     def forward(
-        self, input_ids: torch.Tensor, position_ids: torch.Tensor,
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
         **attention_inputs: Any,
     ) -> torch.Tensor:
         hidden_states = self.embed_tokens(input_ids)
         if input_ids.ndim == 1:
-            position_embeddings = self.rotary_emb(hidden_states.unsqueeze(0), position_ids.unsqueeze(0))
+            position_embeddings = self.rotary_emb(
+                hidden_states.unsqueeze(0), position_ids.unsqueeze(0)
+            )
         else:
             position_embeddings = self.rotary_emb(hidden_states, position_ids)
         for layer in self.layers:
             hidden_states = layer(
-                hidden_states, position_embeddings=position_embeddings, **attention_inputs,
+                hidden_states,
+                position_embeddings=position_embeddings,
+                **attention_inputs,
             )
         return self.norm(hidden_states)
 
@@ -194,7 +223,7 @@ class Qwen3Output:
 
 
 class Qwen3ForCausalLM(nn.Module):
-    def __init__(self, config: Any, device: torch.device):
+    def __init__(self, config: Any, device: torch.device) -> None:
         super().__init__()
         self.config = config
         self.model = Qwen3Model(config, device)
@@ -219,9 +248,15 @@ class Qwen3ForCausalLM(nn.Module):
             if position_ids is None or position_ids.shape != input_ids.shape:
                 raise ValueError("packed input requires one position per token")
             if use_cache or past_key_values is not None or attention_mask is not None:
-                raise ValueError("packed input uses paged KV metadata instead of a dense cache or mask")
+                raise ValueError(
+                    "packed input uses paged KV metadata instead of a dense cache or mask"
+                )
             hidden_states = self.model(
-                input_ids, position_ids, attention_mask=None, past_key_values=None, is_causal=True,
+                input_ids,
+                position_ids,
+                attention_mask=None,
+                past_key_values=None,
+                is_causal=True,
             )
             if logits_indices is not None:
                 hidden_states = hidden_states.index_select(0, logits_indices)
@@ -237,8 +272,36 @@ class Qwen3ForCausalLM(nn.Module):
         query_length = input_ids.size(1)
         if position_ids is None:
             position_ids = torch.arange(
-                past_length, past_length + query_length, device=input_ids.device,
+                past_length,
+                past_length + query_length,
+                device=input_ids.device,
             ).unsqueeze(0)
+        attention_mask, is_causal, flash_layout = self._prepare_dense_attention(
+            attention_mask,
+            past_length,
+            query_length,
+            input_ids.device,
+        )
+        hidden_states = self.model(
+            input_ids,
+            position_ids,
+            attention_mask=attention_mask,
+            past_key_values=cache,
+            is_causal=is_causal,
+            flash_attention4_layout=flash_layout,
+        )
+        logits = self.lm_head(hidden_states)
+        output_cache = cache if use_cache else None
+        return Qwen3Output(logits, output_cache) if return_dict else (logits, output_cache)
+
+    def _prepare_dense_attention(
+        self,
+        attention_mask: torch.Tensor | None,
+        past_length: int,
+        query_length: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor | None, bool, FlashAttention4Layout | None]:
+        """Choose the mask and layout expected by the configured dense attention backend."""
         implementation = self.config._attn_implementation
         is_flash = implementation.startswith("flash_attention")
         is_causal = is_flash or (implementation == "sdpa" and past_length == 0 and query_length > 1)
@@ -248,9 +311,11 @@ class Qwen3ForCausalLM(nn.Module):
         if implementation == "flash_attention_4" and attention_mask is not None:
             flash_layout = FlashAttention4Layout.from_mask(attention_mask, query_length)
         if not is_flash and (
-            attention_mask is not None or implementation == "eager" or (past_length and query_length > 1)
+            attention_mask is not None
+            or implementation == "eager"
+            or (past_length and query_length > 1)
         ):
-            key_positions = torch.arange(past_length + query_length, device=input_ids.device)
+            key_positions = torch.arange(past_length + query_length, device=device)
             allowed = key_positions <= key_positions[past_length:, None]
             allowed = allowed[None, None, :, :]
             if attention_mask is not None:
@@ -258,15 +323,7 @@ class Qwen3ForCausalLM(nn.Module):
             attention_mask = allowed
             is_causal = False
 
-        hidden_states = self.model(
-            input_ids, position_ids, attention_mask=attention_mask,
-            past_key_values=cache, is_causal=is_causal, flash_attention4_layout=flash_layout,
-        )
-        logits = self.lm_head(hidden_states)
-        output_cache = cache if use_cache else None
-        if not return_dict:
-            return logits, output_cache
-        return Qwen3Output(logits, output_cache)
+        return attention_mask, is_causal, flash_layout
 
 
 def packed_checkpoint_slices(model: Qwen3ForCausalLM) -> dict[str, tuple[str, slice]]:
@@ -278,10 +335,20 @@ def packed_checkpoint_slices(model: Qwen3ForCausalLM) -> dict[str, tuple[str, sl
         mlp_path = f"model.layers.{idx}.mlp"
         intermediate_size = layer.mlp.down_proj.in_features
         projections = (
-            (attention_path, "qkv_proj", ("q_proj", "k_proj", "v_proj"),
-             attention.qkv_sizes, attention.qkv_proj.bias is not None),
-            (mlp_path, "gate_up_proj", ("gate_proj", "up_proj"),
-             (intermediate_size, intermediate_size), False),
+            (
+                attention_path,
+                "qkv_proj",
+                ("q_proj", "k_proj", "v_proj"),
+                attention.qkv_sizes,
+                attention.qkv_proj.bias is not None,
+            ),
+            (
+                mlp_path,
+                "gate_up_proj",
+                ("gate_proj", "up_proj"),
+                (intermediate_size, intermediate_size),
+                False,
+            ),
         )
         for prefix, target, sources, sizes, has_bias in projections:
             offset = 0
@@ -295,9 +362,24 @@ def packed_checkpoint_slices(model: Qwen3ForCausalLM) -> dict[str, tuple[str, sl
 
 
 def load_qwen3(
-    config: Any, checkpoint: SafetensorsCheckpoint, device: torch.device,
-    dtype: torch.dtype | str, attention_backend: str,
+    config: Any,
+    checkpoint: SafetensorsCheckpoint,
+    device: torch.device,
+    dtype: torch.dtype | str,
+    attention_backend: str,
 ) -> Qwen3ForCausalLM:
+    _check_attention_backend(attention_backend)
+    if device.type == "cuda":
+        load_cuda_kernels()
+    config._attn_implementation = attention_backend
+    # Meta parameters preserve names and shapes without allocating a second copy of the weights.
+    with torch.device("meta"):
+        model = Qwen3ForCausalLM(config, device)
+    _load_checkpoint_weights(model, checkpoint, device, dtype)
+    return model
+
+
+def _check_attention_backend(attention_backend: str) -> None:
     if attention_backend == "flash_attention_4":
         load_flash_attention4()
     elif attention_backend not in ALL_ATTENTION_FUNCTIONS:
@@ -308,13 +390,18 @@ def load_qwen3(
         version = attention_backend.rsplit("_", 1)[1]
         is_available = getattr(utils, f"is_flash_attn_{version}_available", None)
         if is_available is not None and not is_available():
-            raise ImportError(f"{attention_backend} is unavailable in this PyTorch/CUDA environment")
-    if device.type == "cuda":
-        load_cuda_kernels()
-    config._attn_implementation = attention_backend
-    # Meta parameters retain names and shapes without initializing a second copy of the weights.
-    with torch.device("meta"):
-        model = Qwen3ForCausalLM(config, device)
+            raise ImportError(
+                f"{attention_backend} is unavailable in this PyTorch/CUDA environment"
+            )
+
+
+def _load_checkpoint_weights(
+    model: Qwen3ForCausalLM,
+    checkpoint: SafetensorsCheckpoint,
+    device: torch.device,
+    dtype: torch.dtype | str,
+) -> None:
+    config = model.config
     expected = model.state_dict()
     packed_slices = packed_checkpoint_slices(model)
     packed_parameters = {target for target, _ in packed_slices.values()}
@@ -329,20 +416,26 @@ def load_qwen3(
         metadata = expected[target]
         expected_shape = metadata.shape if rows is None else metadata[rows].shape
         if tensor.shape != expected_shape or not tensor.is_floating_point():
-            raise ValueError(f"Invalid Qwen3 weight {name}: shape={tuple(tensor.shape)}, dtype={tensor.dtype}")
+            raise ValueError(
+                f"Invalid Qwen3 weight {name}: shape={tuple(tensor.shape)}, dtype={tensor.dtype}"
+            )
         if weight_dtype is None:
             weight_dtype = tensor.dtype
         parent, _, parameter_name = target.rpartition(".")
         module = model.get_submodule(parent)
         if rows is None:
-            parameter = nn.Parameter(tensor.to(device=device, dtype=weight_dtype, copy=True), requires_grad=False)
+            parameter = nn.Parameter(
+                tensor.to(device=device, dtype=weight_dtype, copy=True), requires_grad=False
+            )
             setattr(module, parameter_name, parameter)
         else:
             parameter = getattr(module, parameter_name)
             if parameter.is_meta:
                 # Allocate once even if the source projections arrive in different shards.
-                parameter = nn.Parameter(torch.empty_like(metadata, device=device, dtype=weight_dtype),
-                                         requires_grad=False)
+                parameter = nn.Parameter(
+                    torch.empty_like(metadata, device=device, dtype=weight_dtype),
+                    requires_grad=False,
+                )
                 setattr(module, parameter_name, parameter)
             parameter[rows].copy_(tensor)
         missing.remove(name)
@@ -356,4 +449,3 @@ def load_qwen3(
             missing.difference_update((embeddings, head))
     if missing:
         raise ValueError(f"Missing Qwen3 checkpoint weights: {', '.join(sorted(missing))}")
-    return model

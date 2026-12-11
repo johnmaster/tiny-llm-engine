@@ -1,4 +1,5 @@
 """Interfaces between model architectures and shared inference components."""
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -17,8 +18,9 @@ class ModelAdapter(ABC):
         """Find the attention layers that use this adapter's forward contract."""
 
     @abstractmethod
-    def project_qkv(self, backend: Any, module: Any, hidden_states: Any,
-                    kwargs: dict[str, Any]) -> tuple[Any, Any, Any]:
+    def project_qkv(
+        self, backend: Any, module: Any, hidden_states: Any, kwargs: dict[str, Any]
+    ) -> tuple[Any, Any, Any]:
         """Project and position-encode Q/K/V as ``[batch, heads, seq, dim]``."""
 
     def layer_index(self, module: Any) -> int:
@@ -34,5 +36,15 @@ class ModelAdapter(ABC):
         return module.o_proj(attention_output)
 
     def format_attention_output(self, module: Any, attention_output: Any) -> Any:
-        """Return the value expected by the Transformers decoder layer."""
+        """Return the projected hidden states and optional attention weights."""
         return attention_output, None
+
+    @staticmethod
+    def _find_attention_by_class(model: Any, class_name: str) -> list[tuple[str, Any]]:
+        return [
+            (name, module)
+            for name, module in model.named_modules()
+            if name.endswith(".self_attn")
+            and module.__class__.__name__ == class_name
+            and hasattr(module, "config")
+        ]

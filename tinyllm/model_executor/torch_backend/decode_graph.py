@@ -1,4 +1,5 @@
 """Capture and replay native Qwen3 paged decode in batch-size buckets."""
+
 from __future__ import annotations
 
 import logging
@@ -6,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from .paged_forward import decode_tokens
+from .paged_forward import decode_tokens, required_page_count
 
 if TYPE_CHECKING:
     from ...kv_cache import BlockTable
@@ -26,7 +27,7 @@ class _CapturedBatch:
 class PagedDecodeGraph:
     """Keep graph inputs at stable addresses while batches and their pages change."""
 
-    def __init__(self, backend: TorchCausalLMBackend, max_pages: int, max_batch_size: int):
+    def __init__(self, backend: TorchCausalLMBackend, max_pages: int, max_batch_size: int) -> None:
         self.backend = backend
         self.max_pages = max_pages
         self.max_batch_size = max_batch_size
@@ -40,7 +41,10 @@ class PagedDecodeGraph:
         self._disabled_sizes.clear()
 
     def _pack_inputs(
-        self, batch_size: int, tokens: Sequence[int], tables: Sequence[BlockTable],
+        self,
+        batch_size: int,
+        tokens: Sequence[int],
+        tables: Sequence[BlockTable],
         positions: Sequence[int],
     ) -> tuple[list[list[int]], list[int]]:
         """Pack writable slots and page tables, masking any unused rows."""
@@ -54,19 +58,25 @@ class PagedDecodeGraph:
             slots[row] = table.block_ids[page] * block_size + offset
             page_data[row] = table.token_count
             start = batch_size + row * self.max_pages
-            page_data[start:start + len(table.block_ids)] = table.block_ids
+            page_data[start : start + table.num_blocks] = table.block_ids
 
         token_data = [list(tokens) + [0] * padding, list(positions) + [0] * padding, slots]
         return token_data, page_data
 
     def _stage_inputs(
-        self, capture: _CapturedBatch, tokens: Sequence[int], tables: Sequence[BlockTable],
+        self,
+        capture: _CapturedBatch,
+        tokens: Sequence[int],
+        tables: Sequence[BlockTable],
         positions: Sequence[int],
     ) -> None:
         """Upload this step's metadata into the buffers captured by the graph."""
         torch = self.backend.torch
         token_data, page_data = self._pack_inputs(
-            capture.token_data.size(1), tokens, tables, positions,
+            capture.token_data.size(1),
+            tokens,
+            tables,
+            positions,
         )
         capture.token_data.copy_(
             torch.tensor(token_data, dtype=torch.int64, device="cpu", pin_memory=True),
@@ -80,9 +90,11 @@ class PagedDecodeGraph:
     def _layer_pages(self, tables: Sequence[BlockTable]) -> tuple[tuple[Any, Any], ...]:
         """Commit backing memory for the step before launching any graph work."""
         store = self.backend.kv_cache
-        required_blocks = max(max(table.block_ids) for table in tables) + 1
-        return tuple(store.layer_pages(layer, required_blocks=required_blocks)
-                     for layer in range(store.num_layers))
+        required_blocks = required_page_count(tables)
+        return tuple(
+            store.layer_pages(layer, required_blocks=required_blocks)
+            for layer in range(store.num_layers)
+        )
 
     def _capture(self, batch_size: int, layers: tuple[tuple[Any, Any], ...]) -> _CapturedBatch:
         """Warm up with all rows masked, then capture using the same graph inputs."""
@@ -93,7 +105,9 @@ class PagedDecodeGraph:
         ids, positions, slots = token_data.unbind(0)
         slots.fill_(-1)
         page_data = torch.zeros(
-            batch_size * (self.max_pages + 1), dtype=torch.int32, device=backend.device,
+            batch_size * (self.max_pages + 1),
+            dtype=torch.int32,
+            device=backend.device,
         )
         current_stream = cuda.current_stream(backend.device)
         stream = cuda.Stream(device=backend.device)
@@ -117,7 +131,10 @@ class PagedDecodeGraph:
         return _CapturedBatch(graph, output, token_data, page_data)
 
     def run(
-        self, tokens: Sequence[int], tables: Sequence[BlockTable], positions: Sequence[int],
+        self,
+        tokens: Sequence[int],
+        tables: Sequence[BlockTable],
+        positions: Sequence[int],
     ) -> list[int] | None:
         """Replay the smallest suitable bucket against the batch's reserved KV pages."""
         batch_size = len(tokens)
@@ -125,7 +142,7 @@ class PagedDecodeGraph:
             return None
         bucket = min(self.max_batch_size, 1 << (batch_size - 1).bit_length())
         if bucket in self._disabled_sizes or any(
-            len(table.block_ids) > self.max_pages for table in tables
+            table.num_blocks > self.max_pages for table in tables
         ):
             return None
 
@@ -136,7 +153,9 @@ class PagedDecodeGraph:
                 capture = self._capture(bucket, layers)
             except self.backend.torch.OutOfMemoryError as exc:
                 self._disabled_sizes.add(bucket)
-                logger.warning("CUDA Graph batch size %d ran out of memory during capture: %s", bucket, exc)
+                logger.warning(
+                    "CUDA Graph batch size %d ran out of memory during capture: %s", bucket, exc
+                )
                 return None
             self._captures[bucket] = capture
 
