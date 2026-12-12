@@ -12,6 +12,7 @@ from .paged_forward import decode_tokens, required_page_count
 if TYPE_CHECKING:
     from ...kv_cache import BlockTable
     from .backend import TorchCausalLMBackend
+    from .input_batch import GPUInputBatch
 
 logger = logging.getLogger(__name__)
 
@@ -72,20 +73,49 @@ class PagedDecodeGraph:
         tokens: Sequence[int],
         tables: Sequence[BlockTable],
         positions: Sequence[int],
+        *,
+        input_batch: GPUInputBatch | None = None,
     ) -> None:
         """Upload this step's metadata into the buffers captured by the graph."""
         torch = self.backend.torch
-        token_data, page_data = self._pack_inputs(
-            capture.token_data.size(1),
-            tokens,
-            tables,
-            positions,
-        )
         slot = capture.stage_slot
         token_cpu = capture.token_data_cpu[slot]
         page_cpu = capture.page_data_cpu[slot]
-        token_cpu.copy_(torch.tensor(token_data, dtype=torch.int64))
-        page_cpu.copy_(torch.tensor(page_data, dtype=torch.int32))
+        batch_size = capture.token_data.size(1)
+        active = len(tokens)
+
+        if input_batch is not None:
+            block_size = self.backend.kv_cache.block_size
+            padding = batch_size - active
+            slots = [-1] * batch_size
+            for row, (table, position) in enumerate(zip(tables, positions)):
+                page, offset = divmod(position, block_size)
+                slots[row] = table.block_ids[page] * block_size + offset
+            token_data = [list(tokens) + [0] * padding, list(positions) + [0] * padding, slots]
+            token_cpu.copy_(torch.tensor(token_data, dtype=torch.int64))
+
+            page_cpu[:batch_size].zero_()
+            page_cpu[:active].copy_(
+                torch.tensor([table.token_count for table in tables], dtype=torch.int32)
+            )
+            max_used = max(
+                (input_batch.block_table.num_blocks_per_row[r] for r in range(active)), default=0
+            )
+            if max_used > 0:
+                page_view = page_cpu[batch_size:].view(batch_size, self.max_pages)
+                page_view[:active, :max_used].copy_(
+                    input_batch.block_table.block_table.cpu[:active, :max_used]
+                )
+        else:
+            token_data, page_data = self._pack_inputs(
+                batch_size,
+                tokens,
+                tables,
+                positions,
+            )
+            token_cpu.copy_(torch.tensor(token_data, dtype=torch.int64))
+            page_cpu.copy_(torch.tensor(page_data, dtype=torch.int32))
+
         capture.token_data.copy_(token_cpu, non_blocking=True)
         capture.page_data.copy_(page_cpu, non_blocking=True)
         capture.stage_slot = slot ^ 1
@@ -163,6 +193,7 @@ class PagedDecodeGraph:
         positions: Sequence[int],
         *,
         patch_input_ids: Callable[[Any], None] | None = None,
+        input_batch: GPUInputBatch | None = None,
     ) -> Any | None:
         """Replay the smallest suitable bucket and return sampled token IDs on GPU."""
         batch_size = len(tokens)
@@ -187,7 +218,7 @@ class PagedDecodeGraph:
                 return None
             self._captures[bucket] = capture
 
-        self._stage_inputs(capture, tokens, tables, positions)
+        self._stage_inputs(capture, tokens, tables, positions, input_batch=input_batch)
         if patch_input_ids is not None:
             patch_input_ids(capture.token_data[0])
         capture.graph.replay()

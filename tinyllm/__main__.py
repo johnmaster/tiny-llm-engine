@@ -93,6 +93,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="enable CUDA Graph replay for native Qwen3 paged decode",
     )
     parser.add_argument(
+        "--piecewise-cuda-graph",
+        action="store_true",
+        help="enable piecewise CUDA Graph replay for native Qwen3 mixed/packed batches",
+    )
+    parser.add_argument(
         "--gpu-memory-utilization",
         type=float,
         default=EngineConfig.gpu_memory_utilization,
@@ -145,6 +150,7 @@ def _create_backend(args: argparse.Namespace, config: EngineConfig) -> ModelBack
         max_num_batched_tokens=config.max_num_batched_tokens,
         gpu_memory_utilization=config.gpu_memory_utilization,
         enable_cuda_graph_decode=args.cuda_graph_decode,
+        enable_piecewise_cuda_graph=args.piecewise_cuda_graph,
     )
     model_class = type(backend.model)
     print(f"Model implementation: {model_class.__module__}.{model_class.__name__}")

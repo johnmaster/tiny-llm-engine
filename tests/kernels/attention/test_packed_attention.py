@@ -4,7 +4,11 @@ from unittest import TestCase, skipUnless
 
 import torch
 
-from tinyllm.attention.triton_paged import paged_packed_attention, triton
+from tinyllm.attention.triton_paged import (
+    paged_decode_attention,
+    paged_packed_attention,
+    triton,
+)
 
 
 class PackedAttentionTest(TestCase):
@@ -55,3 +59,42 @@ class PackedAttentionTest(TestCase):
             )
             expected.append(output.transpose(0, 1))
         torch.testing.assert_close(actual.float(), torch.cat(expected), atol=2e-3, rtol=2e-3)
+
+    @skipUnless(torch.cuda.is_available() and triton is not None, "requires CUDA and Triton")
+    def test_split_kv_paged_decode_matches_reference_across_splits_and_zero_padding(self):
+        device = "cuda"
+        block_size, query_heads, kv_heads, head_dim = 16, 8, 2, 64
+        scale = head_dim ** -0.5
+        # Mix a long sequence, a very short sequence (< splits), and a zero-length CUDA Graph pad row.
+        lengths = [257, 5, 0]
+        max_pages = 18
+        total_pages = 24
+        generator = torch.Generator(device=device).manual_seed(11)
+        query = torch.randn((3, query_heads, head_dim), device=device, dtype=torch.float16, generator=generator)
+        keys = torch.randn((total_pages, block_size, kv_heads, head_dim), device=device, dtype=torch.float16, generator=generator)
+        values = torch.randn(keys.shape, device=device, dtype=keys.dtype, generator=generator)
+        page_ids = [
+            list(range(17)),
+            [17],
+            [],
+        ]
+        page_table = torch.tensor(
+            [row + [0] * (max_pages - len(row)) for row in page_ids],
+            device=device,
+            dtype=torch.int32,
+        )
+        lengths_tensor = torch.tensor(lengths, device=device, dtype=torch.int32)
+
+        baseline = paged_decode_attention(
+            query, keys, values, page_table, lengths_tensor, scale, num_kv_splits=1
+        )
+        self.assertTrue(torch.equal(baseline[2], torch.zeros_like(baseline[2])))
+
+        for splits in (2, 4, 8, 16):
+            with self.subTest(num_kv_splits=splits):
+                actual = paged_decode_attention(
+                    query, keys, values, page_table, lengths_tensor, scale, num_kv_splits=splits
+                )
+                self.assertFalse(torch.isnan(actual).any().item())
+                self.assertTrue(torch.equal(actual[2], torch.zeros_like(actual[2])))
+                torch.testing.assert_close(actual.float(), baseline.float(), atol=2e-3, rtol=2e-3)

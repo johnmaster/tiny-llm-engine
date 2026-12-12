@@ -29,6 +29,7 @@ from ..interfaces import (
 from . import paged_forward
 from .decode_graph import PagedDecodeGraph
 from .input_batch import GPUInputBatch
+from .piecewise_graph import PiecewisePackedGraph
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +175,7 @@ class TorchCausalLMBackend:
         paged_prefill_block_n: int = 64,
         gpu_memory_utilization: float = 0.85,
         enable_cuda_graph_decode: bool = False,
+        enable_piecewise_cuda_graph: bool = False,
     ) -> None:
         try:
             import torch
@@ -252,6 +254,9 @@ class TorchCausalLMBackend:
         if enable_cuda_graph_decode:
             graph_max_pages = min(max_pages, self.kv_cache.manager.num_blocks)
             self._decode_graph = self._make_decode_graph(graph_max_pages, max_num_seqs)
+        self._piecewise_graph: PiecewisePackedGraph | None = None
+        if enable_piecewise_cuda_graph:
+            self._piecewise_graph = self._make_piecewise_graph(max_num_batched_tokens)
         self._input_batch = GPUInputBatch(
             torch,
             max_num_seqs=max_num_seqs,
@@ -401,6 +406,25 @@ class TorchCausalLMBackend:
         )
         return None
 
+    def _make_piecewise_graph(self, max_tokens: int) -> PiecewisePackedGraph | None:
+        """Limit piecewise capture to packed native Qwen3 on CUDA with default RoPE."""
+        if self.device.type == "cuda" and self._paged_decode_enabled:
+            from ...attention.triton_paged import triton
+            from ..models.qwen3 import Qwen3ForCausalLM, RotaryEmbedding
+
+            if (
+                isinstance(self.model, Qwen3ForCausalLM)
+                and isinstance(self.model.model.rotary_emb, RotaryEmbedding)
+                and triton is not None
+                and hasattr(self.torch.ops.tinyllm_cuda, "reshape_and_cache")
+            ):
+                return PiecewisePackedGraph(self, max_tokens)
+        logger.warning(
+            "Piecewise CUDA Graph requires native Qwen3 on CUDA with default RoPE, "
+            "Triton, and the prebuilt reshape_and_cache kernel; using eager packed execution"
+        )
+        return None
+
     def _configure_attention_layers(self, attention_backend: str) -> None:
         """Discover and validate attention layers and register diagnostic hooks."""
         self._attention_calls: dict[str, int] = {}
@@ -515,6 +539,8 @@ class TorchCausalLMBackend:
             if prefill_layers
             else self.attention_backend
         )
+        if self._piecewise_graph is not None:
+            prefill_mode += f", Piecewise CUDA Graph replays: {self._piecewise_graph.replays}"
         adapter_name = self.model_adapter.name if self.model_adapter is not None else "HF"
         return (
             f"Model adapter: {adapter_name}; attention layers executed: {invoked}/{total}; "
@@ -567,6 +593,8 @@ class TorchCausalLMBackend:
         self._last_sampled_req_ids = []
         if self._decode_graph is not None:
             self._decode_graph.reset()
+        if self._piecewise_graph is not None:
+            self._piecewise_graph.reset()
         self.kv_cache.close()
 
     def encode(self, prompt: str) -> list[int]:
@@ -1018,16 +1046,29 @@ class TorchCausalLMBackend:
                 logits_indices = torch.tensor(sampled_positions, dtype=torch.long, device=device)
 
             self._patch_placeholder_tokens(input_ids, placeholder_targets)
-            result = self.model(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                use_cache=False,
-                logits_indices=logits_indices,
-                return_dict=True,
-            )
-            if result.logits.size(0) != len(sampled_positions):
+            logits = None
+            if (
+                self._piecewise_graph is not None
+                and self._attention_output_capture is None
+            ):
+                logits = self._piecewise_graph.run(
+                    input_ids,
+                    position_ids,
+                    logits_indices,
+                    self._paged_context,
+                )
+            if logits is None:
+                result = self.model(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    use_cache=False,
+                    logits_indices=logits_indices,
+                    return_dict=True,
+                )
+                logits = result.logits
+            if logits.size(0) != len(sampled_positions):
                 raise BackendFatalError("model returned the wrong number of packed logits")
-            sampled_tensor = result.logits.argmax(dim=-1) if sampled_positions else None
+            sampled_tensor = logits.argmax(dim=-1) if sampled_positions else None
             self._record_sampled_tokens(sampled_req_ids, sampled_tensor)
             if scheduler_managed:
                 states: list[object] = [
@@ -1244,6 +1285,7 @@ class TorchCausalLMBackend:
                     lengths,
                     patch_input_ids=patch_fn,
                     staged_inputs=staged_inputs,
+                    input_batch=self._input_batch if use_persistent else None,
                 )
             else:
                 sampled_tensor = self._decode_step_dense_tensor(
@@ -1273,11 +1315,16 @@ class TorchCausalLMBackend:
         *,
         patch_input_ids: Any | None = None,
         staged_inputs: dict[str, Any] | None = None,
+        input_batch: GPUInputBatch | None = None,
     ) -> Any:
         """Replay the batch's CUDA Graph or eager paged decode and return GPU token IDs."""
         if self._decode_graph is not None and self._attention_output_capture is None:
             result = self._decode_graph.run_tensor(
-                tokens, tables, lengths, patch_input_ids=patch_input_ids
+                tokens,
+                tables,
+                lengths,
+                patch_input_ids=patch_input_ids,
+                input_batch=input_batch,
             )
             if result is not None:
                 # Python hooks run during capture, but replay only launches GPU work.

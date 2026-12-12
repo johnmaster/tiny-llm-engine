@@ -7,7 +7,7 @@ except ImportError as exc:
     raise SkipTest("RMSNorm tests require PyTorch") from exc
 
 from tinyllm.ops.cuda_kernels import load_cuda_kernels
-from tinyllm.ops.normalization.rms_norm import rms_norm
+from tinyllm.ops.normalization.rms_norm import fused_add_rms_norm, rms_norm
 
 
 def reference(input, weight, eps):
@@ -47,3 +47,48 @@ class RMSNormTest(TestCase):
                     actual = torch.ops.tinyllm_cuda.rms_norm(input, weight, 1e-6)
                     torch.testing.assert_close(actual, expected)
                     torch.testing.assert_close(rms_norm(input, weight, 1e-6), actual)
+            # Also exercise the 128-bit vectorized contiguous fast path.
+            vec_hidden = torch.randn(4, 1024, **options)
+            vec_weight = torch.linspace(0.5, 1.5, 1024, **options)
+            torch.testing.assert_close(
+                rms_norm(vec_hidden, vec_weight, 1e-6),
+                reference(vec_hidden, vec_weight, 1e-6),
+            )
+
+    def test_fused_add_rms_norm_cpu_fallback_preserves_dtype_and_gradients(self):
+        hidden = torch.linspace(-1, 1, 30, dtype=torch.bfloat16).reshape(3, 10).requires_grad_()
+        residual = torch.linspace(0.5, 2.0, 30, dtype=torch.bfloat16).reshape(3, 10).requires_grad_()
+        weight = torch.linspace(0.5, 1.5, 10, dtype=hidden.dtype).requires_grad_()
+        out, updated = fused_add_rms_norm(hidden, residual, weight, 1e-6)
+        expected_residual = residual + hidden
+        torch.testing.assert_close(updated, expected_residual)
+        torch.testing.assert_close(out, reference(expected_residual, weight, 1e-6))
+        (out.float().sum() + updated.float().sum()).backward()
+        self.assertIsNotNone(hidden.grad)
+        self.assertIsNotNone(residual.grad)
+        self.assertIsNotNone(weight.grad)
+
+    @skipUnless(torch.cuda.is_available(), "requires a CUDA GPU")
+    @torch.inference_mode()
+    def test_fused_add_rms_norm_cuda_matches_reference_vectorized_and_scalar(self):
+        if not load_cuda_kernels():
+            self.skipTest("build the extension with python -m tinyllm.ops.build_cuda_kernels")
+        dtypes = [torch.float32, torch.float16]
+        if torch.cuda.is_bf16_supported():
+            dtypes.append(torch.bfloat16)
+        for dtype in dtypes:
+            options = {"device": "cuda", "dtype": dtype}
+            # Exercise warp vectorized (128), block vectorized (4096), and scalar tail (1025).
+            for width in (128, 1025, 4096):
+                with self.subTest(dtype=dtype, width=width):
+                    hidden = torch.randn(3, width, **options)
+                    residual = torch.randn(3, width, **options)
+                    weight = torch.linspace(0.5, 1.5, width, **options)
+                    expected_residual = residual + hidden
+                    expected_out = reference(expected_residual, weight, 1e-6)
+
+                    actual_out, actual_residual = fused_add_rms_norm(
+                        hidden.clone(), residual.clone(), weight, 1e-6
+                    )
+                    torch.testing.assert_close(actual_residual, expected_residual)
+                    torch.testing.assert_close(actual_out, expected_out)

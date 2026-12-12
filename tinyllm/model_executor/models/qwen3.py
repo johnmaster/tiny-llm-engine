@@ -18,7 +18,7 @@ from ...attention.flash_attention4 import (
 )
 from ...ops.activation.silu_and_mul import silu_and_mul
 from ...ops.cuda_kernels import load_cuda_kernels
-from ...ops.normalization.rms_norm import rms_norm
+from ...ops.normalization.rms_norm import fused_add_rms_norm, rms_norm
 from ...ops.position_encoding.rotary import apply_rotary, rotary_cos_sin
 from ..safetensors_checkpoint import SafetensorsCheckpoint
 
@@ -29,7 +29,13 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(size))
         self.eps = eps
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if residual is not None:
+            return fused_add_rms_norm(hidden_states, residual, self.weight, self.eps)
         return rms_norm(hidden_states, self.weight, self.eps)
 
 
@@ -176,12 +182,20 @@ class Qwen3DecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def forward(self, hidden_states: torch.Tensor, **attention_inputs: Any) -> torch.Tensor:
-        attention_output, _ = self.self_attn(
-            self.input_layernorm(hidden_states), **attention_inputs
-        )
-        hidden_states = hidden_states + attention_output
-        return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        **attention_inputs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        attention_output, _ = self.self_attn(hidden_states, **attention_inputs)
+        hidden_states, residual = self.post_attention_layernorm(attention_output, residual)
+        return self.mlp(hidden_states), residual
 
 
 class Qwen3Model(nn.Module):
@@ -207,12 +221,17 @@ class Qwen3Model(nn.Module):
             )
         else:
             position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        residual: torch.Tensor | None = None
         for layer in self.layers:
-            hidden_states = layer(
+            hidden_states, residual = layer(
                 hidden_states,
+                residual=residual,
                 position_embeddings=position_embeddings,
                 **attention_inputs,
             )
+        if residual is not None:
+            hidden_states, _ = self.norm(hidden_states, residual)
+            return hidden_states
         return self.norm(hidden_states)
 
 
