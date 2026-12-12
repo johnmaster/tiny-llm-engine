@@ -415,6 +415,7 @@ class GPUInputBatchTest(TestCase):
             seq_lengths=[3, 5],
             sampled_positions=[2, 7],
             decode_rows=None,
+            tiles=[(0, 0), (1, 0)],
         )
         expected_slots = [
             b1[0] * 4 + 0,
@@ -428,9 +429,18 @@ class GPUInputBatchTest(TestCase):
         ]
         self.assertEqual(staged["cache_slots"].tolist(), expected_slots)
         self.assertEqual(staged["page_table"].tolist(), [[b1[0], 0], [b2[0], b2[1]]])
+        self.assertEqual(staged["tiles"].tolist(), [[0, 0], [1, 0]])
         # Double-buffering ping-pong advances slot on CUDA after each copy.
         self.assertEqual(batch.input_ids._slot, 1)
+        self.assertEqual(batch.tiles._slot, 1)
         self.assertEqual(batch.block_table._block_table_stage_slot, 1)
+
+        # Verify pinned placeholder scatter index staging and ping-pong alternation.
+        dst_t, src_t = batch.stage_patch_indices([0, 3], [1, 0])
+        self.assertEqual(dst_t.tolist(), [0, 3])
+        self.assertEqual(src_t.tolist(), [1, 0])
+        self.assertEqual(batch.patch_dst_indices._slot, 1)
+        self.assertEqual(batch.patch_src_indices._slot, 1)
 
         # Finish req-1, incrementally append a block to req-2 (now crossing to 3rd block -> auto-grow!).
         t2, b2_more, _ = manager.allocate_slots(t2, 4)
@@ -460,6 +470,120 @@ class GPUInputBatchTest(TestCase):
         self.assertEqual(dec["lengths"].tolist(), [10])
         self.assertEqual(dec["cache_slots"].tolist(), [t2.block_ids[2] * 4 + 1])
         self.assertEqual(batch.input_ids._slot, 0)
+
+    def test_transaction_rolls_back_persistent_block_table_on_batch_failure(self):
+        torch = _FakeTorch()
+        batch = GPUInputBatch(
+            torch,
+            max_num_seqs=3,
+            max_blocks_per_req=4,
+            max_num_batched_tokens=16,
+            block_size=4,
+            device="cuda:0",
+        )
+        manager = PagedKVCacheManager(10, block_size=4)
+        t1, b1, _ = manager.allocate_slots(None, 4)
+        t2, b2, _ = manager.allocate_slots(None, 4)
+        self.addCleanup(manager.release, t1)
+        self.addCleanup(manager.release, t2)
+
+        batch.update_states([
+            BatchInput([1, 2, 3, 4], ScheduledKVState(t1), None, True, False,
+                       request_id="req-1", block_table=t1, new_block_ids=tuple(b1), old_token_count=0),
+            BatchInput([5, 6, 7, 8], ScheduledKVState(t2), None, True, False,
+                       request_id="req-2", block_table=t2, new_block_ids=tuple(b2), old_token_count=0),
+        ])
+
+        # Simulate a failing batch that evicts req-2, appends a new block to req-1, and adds req-3.
+        t1, b1_extra, _ = manager.allocate_slots(t1, 1)
+        t3, b3, _ = manager.allocate_slots(None, 8)
+        failing_rows = [
+            BatchInput([9], ScheduledKVState(t1), None, True, True,
+                       request_id="req-1", block_table=t1, new_block_ids=tuple(b1_extra), old_token_count=4),
+            BatchInput([10] * 8, ScheduledKVState(t3), None, True, False,
+                       request_id="req-3", block_table=t3, new_block_ids=tuple(b3), old_token_count=0),
+        ]
+        with self.assertRaises(BackendBatchOutOfMemory):
+            with batch.transaction(failing_rows, finished_req_ids={"req-2"}):
+                self.assertEqual(batch.req_ids, ["req-1", "req-3"])
+                self.assertEqual(batch.block_table.row_blocks[0], list(t1.block_ids))
+                self.assertEqual(batch.block_table.row_blocks[1], list(t3.block_ids))
+                raise BackendBatchOutOfMemory("simulated OOM during forward")
+
+        # Persistent GPUInputBatch must be completely restored to its pre-failure state.
+        self.assertEqual(batch.req_ids, ["req-1", "req-2"])
+        self.assertEqual(batch.req_id_to_index, {"req-1": 0, "req-2": 1})
+        self.assertEqual(batch.block_table.row_blocks[0], list(b1))
+        self.assertEqual(batch.block_table.row_blocks[1], list(b2))
+        self.assertEqual(batch.block_table.num_blocks_per_row[:3], [1, 1, 0])
+        self.assertEqual(batch.block_table.block_table.cpu[0, :2].tolist(), [b1[0], 0])
+        self.assertEqual(batch.block_table.block_table.cpu[1, :2].tolist(), [b2[0], 0])
+
+        # Roll back KV manager and retry req-3 with halved chunk -> must not contain stale blocks.
+        manager.rollback_slots(t1, 4, b1_extra, created_table=False)
+        manager.rollback_slots(t3, 0, b3, created_table=True)
+        t3_retry, b3_retry, _ = manager.allocate_slots(None, 4)
+        self.addCleanup(manager.release, t3_retry)
+        retry_row = BatchInput(
+            [10] * 4, ScheduledKVState(t3_retry), None, False, False,
+            request_id="req-3", block_table=t3_retry, new_block_ids=tuple(b3_retry), old_token_count=0,
+        )
+        with batch.transaction([retry_row], finished_req_ids={"req-2"}):
+            pass
+        self.assertEqual(batch.req_id_to_index["req-3"], 0)
+        self.assertEqual(batch.block_table.row_blocks[0], list(t3_retry.block_ids))
+        self.assertEqual(batch.block_table.num_blocks_per_row[0], 1)
+
+    def test_end_to_end_scheduler_oom_rollback_keeps_persistent_input_batch_exact(self):
+        backend = _SchedulerManagedKVBackend(num_blocks=8, block_size=4)
+        input_batch = GPUInputBatch(
+            _FakeTorch(),
+            max_num_seqs=2,
+            max_blocks_per_req=4,
+            max_num_batched_tokens=16,
+            block_size=4,
+            device="cuda:0",
+        )
+        backend.clear_finished_requests = lambda ids: (
+            input_batch.clear_finished(ids),
+            backend.clear_prev_sampled(tuple(ids)),
+        )
+        original_exec = backend.execute_batch
+        fail_once = {"triggered": False}
+
+        def transactional_exec(rows, *, prefill_backend="packed", finished_req_ids=()):
+            with input_batch.transaction(rows, finished_req_ids):
+                for idx, row in enumerate(rows):
+                    self.assertEqual(
+                        input_batch.block_table.row_blocks[idx],
+                        list(row.block_table.block_ids),
+                    )
+                if not fail_once["triggered"] and len(rows) == 2:
+                    fail_once["triggered"] = True
+                    raise BackendBatchOutOfMemory("mixed batch OOM")
+                return original_exec(
+                    rows, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
+                )
+
+        backend.execute_batch = transactional_exec
+        engine = LLMEngine(
+            backend,
+            EngineConfig(async_scheduling=True, max_num_seqs=2, prefill_chunk_size=4),
+        )
+        self.addCleanup(engine.shutdown)
+
+        # First request occupies block 0; second request joins as a mixed batch that OOMs once.
+        req1 = engine._scheduler.add_request("abcd", max_tokens=3)
+        self.assertTrue(engine.step())
+        req2 = engine._scheduler.add_request("efghijkl", max_tokens=2)
+        while engine.step():
+            pass
+
+        self.assertTrue(fail_once["triggered"])
+        self.assertEqual((req1.status, req2.status), (RequestStatus.FINISHED, RequestStatus.FINISHED))
+        self.assertEqual((len(req1.output_tokens), len(req2.output_tokens)), (3, 2))
+        self.assertEqual(input_batch.num_reqs, 0)
+        self.assertEqual(backend.kv_cache.manager.free_blocks, 8)
 
 
 class StartupMemoryProfilingTest(TestCase):
@@ -506,3 +630,52 @@ class StartupMemoryProfilingTest(TestCase):
         backend.gpu_memory_utilization = 0.65
         with self.assertRaisesRegex(RuntimeError, "Not enough GPU memory for KV cache"):
             backend._determine_available_kv_memory(512, bytes_per_block)
+
+    def test_startup_profiling_reserves_piecewise_and_decode_cuda_graph_memory(self):
+        gib = 1024**3
+        total_mem = 24 * gib
+        model_weights = 16 * gib
+        peak_activation = 1 * gib
+        free_after = total_mem - model_weights
+        bytes_per_block = 1024 * 1024
+
+        model_config = SimpleNamespace(
+            num_hidden_layers=36,
+            hidden_size=4096,
+            intermediate_size=12288,
+            num_attention_heads=32,
+            num_key_value_heads=8,
+            head_dim=128,
+            vocab_size=151936,
+        )
+        backend = object.__new__(TorchCausalLMBackend)
+        backend.device = SimpleNamespace(type="cuda")
+        backend.gpu_memory_utilization = 0.85
+        backend.max_num_seqs = 8
+        backend.max_model_len = 4096
+        backend.max_num_batched_tokens = 512
+        backend.kv_block_size = 16
+        backend._supports_packed_forward = True
+        backend._enable_piecewise_cuda_graph = True
+        backend._enable_cuda_graph_decode = True
+        cuda_ns = SimpleNamespace(
+            empty_cache=lambda: None,
+            synchronize=lambda _dev: None,
+            reset_peak_memory_stats=lambda _dev: None,
+            memory_allocated=lambda _dev: model_weights,
+            max_memory_allocated=lambda _dev: model_weights + peak_activation,
+            mem_get_info=lambda _dev: (free_after, total_mem),
+        )
+        backend.torch = SimpleNamespace(cuda=cuda_ns, inference_mode=nullcontext)
+        backend._profile_run = lambda _tokens: None
+
+        baseline_blocks = backend._determine_available_kv_memory(512, bytes_per_block)
+        cg_bytes = backend._estimate_cudagraph_memory_bytes(model_config, 2)
+        self.assertGreater(cg_bytes, 0)
+        reserved_blocks = backend._determine_available_kv_memory(
+            512, bytes_per_block, cudagraph_memory_bytes=cg_bytes
+        )
+        self.assertEqual(backend._cudagraph_memory_bytes, cg_bytes)
+        self.assertLess(reserved_blocks, baseline_blocks)
+        expected_bytes = int(total_mem * 0.85) - (model_weights + peak_activation + cg_bytes)
+        self.assertEqual(reserved_blocks, expected_bytes // bytes_per_block)

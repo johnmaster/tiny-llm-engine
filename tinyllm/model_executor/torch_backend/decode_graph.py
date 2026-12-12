@@ -7,7 +7,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ...attention.triton_paged import choose_decode_num_kv_splits
 from .paged_forward import decode_tokens, required_page_count
+from .piecewise_graph import piecewise_bucket_sizes
 
 if TYPE_CHECKING:
     from ...kv_cache import BlockTable
@@ -37,12 +39,49 @@ class PagedDecodeGraph:
         self.max_batch_size = max_batch_size
         self._captures: dict[int, _CapturedBatch] = {}
         self._disabled_sizes: set[int] = set()
+        self._graph_pool: Any = None
         self.replays = 0
+
+    @staticmethod
+    def estimate_memory_bytes(
+        config: Any,
+        bytes_per_element: int,
+        max_batch_size: int,
+        max_pages: int,
+    ) -> int:
+        """Estimate GPU memory reserved by decode CUDA Graph buffers, shared pool, and metadata."""
+        buckets = piecewise_bucket_sizes(max_batch_size)
+        if not buckets:
+            return 0
+        num_layers = int(getattr(config, "num_hidden_layers", 1))
+        hidden_size = int(getattr(config, "hidden_size", 1))
+        intermediate_size = int(getattr(config, "intermediate_size", hidden_size * 4))
+        num_heads = int(getattr(config, "num_attention_heads", 1))
+        num_kv_heads = int(getattr(config, "num_key_value_heads", num_heads))
+        head_dim = int(getattr(config, "head_dim", hidden_size // max(1, num_heads)))
+        vocab_size = int(getattr(config, "vocab_size", 0))
+        qkv_dim = (num_heads + 2 * num_kv_heads) * head_dim
+
+        io_bytes = sum(buckets) * (32 + (max_pages + 1) * 4)
+        max_bucket = buckets[-1]
+        num_splits = choose_decode_num_kv_splits(max_bucket, num_heads)
+        split_kv_scratch = (
+            max_bucket * num_heads * num_splits * (head_dim + 1) * 4 if num_splits > 1 else 0
+        )
+        pool_bytes = (
+            max_bucket
+            * bytes_per_element
+            * (3 * intermediate_size + 2 * hidden_size + 2 * qkv_dim + vocab_size)
+            + split_kv_scratch
+        )
+        graph_overhead_bytes = len(buckets) * num_layers * 128 * 1024
+        return io_bytes + pool_bytes + graph_overhead_bytes
 
     def reset(self) -> None:
         """Discard captures before releasing the KV storage they refer to."""
         self._captures.clear()
         self._disabled_sizes.clear()
+        self._graph_pool = None
 
     def _pack_inputs(
         self,
@@ -146,6 +185,8 @@ class PagedDecodeGraph:
         stream = cuda.Stream(device=backend.device)
         stream.wait_stream(current_stream)
         graph = cuda.CUDAGraph()
+        if self._graph_pool is None:
+            self._graph_pool = cuda.graph_pool_handle()
         backend._paged_context = {
             "mode": "packed_decode",
             "cache_slots": slots,
@@ -156,7 +197,7 @@ class PagedDecodeGraph:
         try:
             with cuda.stream(stream):
                 decode_tokens(backend, ids, positions)
-                with cuda.graph(graph, stream=stream):
+                with cuda.graph(graph, pool=self._graph_pool, stream=stream):
                     output = decode_tokens(backend, ids, positions)
         finally:
             backend._paged_context = None

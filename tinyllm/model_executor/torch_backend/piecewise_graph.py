@@ -30,6 +30,19 @@ def choose_piecewise_bucket(num_tokens: int, max_tokens: int) -> int | None:
     return min(max_tokens, 1 << (num_tokens - 1).bit_length())
 
 
+def piecewise_bucket_sizes(max_tokens: int) -> list[int]:
+    """Return all distinct bucket sizes reachable by ``choose_piecewise_bucket``."""
+    if max_tokens < 1:
+        return []
+    buckets: list[int] = []
+    size = 1
+    while size < max_tokens:
+        buckets.append(size)
+        size <<= 1
+    buckets.append(max_tokens)
+    return buckets
+
+
 @dataclass
 class _CapturedPiecewiseBucket:
     bucket_size: int
@@ -53,12 +66,42 @@ class PiecewisePackedGraph:
         self.max_tokens = max(1, max_tokens)
         self._captures: dict[int, _CapturedPiecewiseBucket] = {}
         self._disabled_sizes: set[int] = set()
+        self._graph_pool: Any = None
         self.replays = 0
+
+    @staticmethod
+    def estimate_memory_bytes(config: Any, bytes_per_element: int, max_tokens: int) -> int:
+        """Estimate GPU memory reserved by piecewise graph buffers, shared pool, and metadata."""
+        buckets = piecewise_bucket_sizes(max_tokens)
+        if not buckets:
+            return 0
+        num_layers = int(getattr(config, "num_hidden_layers", 1))
+        hidden_size = int(getattr(config, "hidden_size", 1))
+        intermediate_size = int(getattr(config, "intermediate_size", hidden_size * 4))
+        num_heads = int(getattr(config, "num_attention_heads", 1))
+        num_kv_heads = int(getattr(config, "num_key_value_heads", num_heads))
+        head_dim = int(getattr(config, "head_dim", hidden_size // max(1, num_heads)))
+        qkv_dim = (num_heads + 2 * num_kv_heads) * head_dim
+
+        # Static per-bucket I/O tensors (ids, positions, cos/sin, residual/final, q/k/v/attn_out).
+        io_per_token = 16 + bytes_per_element * (
+            2 * head_dim + 2 * hidden_size + 2 * num_heads * head_dim + 2 * num_kv_heads * head_dim
+        )
+        io_bytes = sum(buckets) * io_per_token
+        # Shared CUDA Graph memory pool holds one layer's peak intermediates at max_bucket.
+        max_bucket = buckets[-1]
+        pool_bytes = max_bucket * bytes_per_element * (
+            3 * intermediate_size + 2 * hidden_size + 2 * qkv_dim
+        )
+        # Driver graph executable/node overhead per captured piece across all buckets.
+        graph_overhead_bytes = len(buckets) * (num_layers + 1) * 128 * 1024
+        return io_bytes + pool_bytes + graph_overhead_bytes
 
     def reset(self) -> None:
         """Discard all captured piecewise graphs."""
         self._captures.clear()
         self._disabled_sizes.clear()
+        self._graph_pool = None
 
     def _capture(self, bucket_size: int) -> _CapturedPiecewiseBucket:
         backend = self.backend
@@ -127,7 +170,9 @@ class PiecewisePackedGraph:
         current_stream = cuda.current_stream(device)
         stream = cuda.Stream(device=device)
         stream.wait_stream(current_stream)
-        pool = cuda.graph_pool_handle()
+        if self._graph_pool is None:
+            self._graph_pool = cuda.graph_pool_handle()
+        pool = self._graph_pool
 
         bridge_fns = [make_bridge(idx) for idx in range(len(layers) - 1)]
         prologue_graph = cuda.CUDAGraph()

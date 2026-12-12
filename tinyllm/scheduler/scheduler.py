@@ -281,11 +281,13 @@ class Scheduler:
             appended_block_ids=tuple(appended),
             created_table=created_table,
             had_prefix_match=had_prefix_match,
+            cow_copied=cow_copied,
         )
-        if is_new or cow_copied:
+        if is_new or cow_copied or req._sync_block_table:
             new_block_ids[req.request_id] = tuple(table.block_ids)
-            if cow_copied:
+            if cow_copied or req._sync_block_table:
                 replaced_rows.add(req.request_id)
+                req._sync_block_table = False
         else:
             new_block_ids[req.request_id] = tuple(appended)
 
@@ -303,6 +305,8 @@ class Scheduler:
         elif record.had_prefix_match:
             req.state = None
             req.prefix_match = PrefixMatch(record.previous_token_count, record.table)
+        elif record.cow_copied:
+            req._sync_block_table = True
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         """Advance request token progress right after scheduling (vLLM style)."""
@@ -906,6 +910,7 @@ class Scheduler:
         req._cached_prefix_blocks = 0
         req._prefill_chunk_limit = None
         req._prefill_full_chunk_streak = 0
+        req._sync_block_table = False
         req.num_stale_output_tokens = req.num_in_flight_tokens
         req.num_output_placeholders = 0
         req.status = status
