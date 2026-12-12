@@ -6,11 +6,12 @@ supported architectures to paged attention through registered adapters.
 
 from __future__ import annotations
 
+import gc
 import logging
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from itertools import chain
+from itertools import accumulate, chain
 from numbers import Integral
 from typing import Any
 
@@ -22,10 +23,12 @@ from ..interfaces import (
     BackendFatalError,
     BatchInput,
     RequestBatchError,
+    ScheduledKVState,
     is_eos_token,
 )
 from . import paged_forward
 from .decode_graph import PagedDecodeGraph
+from .input_batch import GPUInputBatch
 
 logger = logging.getLogger(__name__)
 
@@ -104,9 +107,11 @@ def _validate_backend_options(
     attention_backend: str,
     max_num_seqs: int,
     max_model_len: int,
+    max_num_batched_tokens: int,
     kv_block_size: int,
     paged_prefill_block_m: int,
     paged_prefill_block_n: int,
+    gpu_memory_utilization: float,
 ) -> Any:
     """Validate backend options and resolve the requested model dtype."""
     if device.startswith("cuda") and not torch.cuda.is_available():
@@ -129,8 +134,12 @@ def _validate_backend_options(
         raise ValueError(
             "paged prefill tiles must use block_m in {16, 32} and block_n in {64, 128}"
         )
-    if max_num_seqs < 1 or max_model_len < 1 or kv_block_size < 1:
-        raise ValueError("max_num_seqs, max_model_len, and kv_block_size must be positive")
+    if max_num_seqs < 1 or max_model_len < 1 or max_num_batched_tokens < 1 or kv_block_size < 1:
+        raise ValueError(
+            "max_num_seqs, max_model_len, max_num_batched_tokens, and kv_block_size must be positive"
+        )
+    if not 0 < gpu_memory_utilization <= 1:
+        raise ValueError("gpu_memory_utilization must be in (0, 1]")
     return dtype_map[dtype]
 
 
@@ -148,6 +157,7 @@ def _supports_native_qwen3(config: Any) -> bool:
 
 class TorchCausalLMBackend:
     supports_async_scheduling: bool = True
+    scheduler_managed_kv: bool = True
 
     def __init__(
         self,
@@ -158,9 +168,11 @@ class TorchCausalLMBackend:
         attention_backend: str = "sdpa",
         max_num_seqs: int = 8,
         max_model_len: int = 8192,
+        max_num_batched_tokens: int = 512,
         kv_block_size: int = 16,
         paged_prefill_block_m: int = 16,
         paged_prefill_block_n: int = 64,
+        gpu_memory_utilization: float = 0.85,
         enable_cuda_graph_decode: bool = False,
     ) -> None:
         try:
@@ -176,10 +188,17 @@ class TorchCausalLMBackend:
             attention_backend=attention_backend,
             max_num_seqs=max_num_seqs,
             max_model_len=max_model_len,
+            max_num_batched_tokens=max_num_batched_tokens,
             kv_block_size=kv_block_size,
             paged_prefill_block_m=paged_prefill_block_m,
             paged_prefill_block_n=paged_prefill_block_n,
+            gpu_memory_utilization=gpu_memory_utilization,
         )
+        self.gpu_memory_utilization = gpu_memory_utilization
+        self.max_model_len = max_model_len
+        self.max_num_batched_tokens = max_num_batched_tokens
+        self._peak_activation_bytes = 0
+        self._profiled_kv_memory_bytes = 0
         self.torch = torch
         self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
         if self.tokenizer.pad_token_id is None:
@@ -233,12 +252,88 @@ class TorchCausalLMBackend:
         if enable_cuda_graph_decode:
             graph_max_pages = min(max_pages, self.kv_cache.manager.num_blocks)
             self._decode_graph = self._make_decode_graph(graph_max_pages, max_num_seqs)
+        self._input_batch = GPUInputBatch(
+            torch,
+            max_num_seqs=max_num_seqs,
+            max_blocks_per_req=min(max_pages, self.kv_cache.manager.num_blocks),
+            max_num_batched_tokens=max_num_batched_tokens,
+            block_size=kv_block_size,
+            device=self.device,
+        )
         self._async_output_copy_stream = (
             torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
         )
         self._prev_sampled_tokens: dict[str, tuple[Any, int]] = {}
         self._last_sampled_tensor: Any = None
         self._last_sampled_req_ids: list[str] = []
+
+    def _profile_run(self, max_num_batched_tokens: int) -> None:
+        """Run one dummy forward pass to measure peak activation and workspace memory."""
+        torch = self.torch
+        profile_tokens = max(1, min(max_num_batched_tokens, self.max_model_len))
+        input_ids = torch.zeros((1, profile_tokens), dtype=torch.long, device=self.device)
+        position_ids = torch.arange(profile_tokens, dtype=torch.long, device=self.device).unsqueeze(
+            0
+        )
+        with torch.inference_mode():
+            output = self.model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                use_cache=False,
+                return_dict=True,
+            )
+            del output
+        del input_ids, position_ids
+
+    def _determine_available_kv_memory(
+        self, max_num_batched_tokens: int, bytes_per_block: int
+    ) -> int:
+        """Profile peak activation memory and compute KV cache byte budget (vLLM style)."""
+        torch = self.torch
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize(self.device)
+        torch.cuda.reset_peak_memory_stats(self.device)
+        allocated_before = torch.cuda.memory_allocated(self.device)
+
+        self._profile_run(max_num_batched_tokens)
+        torch.cuda.synchronize(self.device)
+        peak_allocated = torch.cuda.max_memory_allocated(self.device)
+        peak_activation_bytes = max(0, peak_allocated - allocated_before)
+
+        gc.collect()
+        torch.cuda.empty_cache()
+        free_after, total_memory = torch.cuda.mem_get_info(self.device)
+        requested_memory = int(total_memory * self.gpu_memory_utilization)
+        used_memory = total_memory - free_after
+        non_kv_memory = used_memory + peak_activation_bytes
+        available_kv_bytes = min(
+            requested_memory - non_kv_memory,
+            free_after - peak_activation_bytes,
+        )
+        self._peak_activation_bytes = peak_activation_bytes
+        self._profiled_kv_memory_bytes = max(0, available_kv_bytes)
+        if available_kv_bytes < bytes_per_block:
+            gib = 1024**3
+            raise RuntimeError(
+                "Not enough GPU memory for KV cache after startup profiling: "
+                f"total={total_memory / gib:.2f} GiB, free={free_after / gib:.2f} GiB, "
+                f"peak_activation={peak_activation_bytes / gib:.2f} GiB, "
+                f"gpu_memory_utilization={self.gpu_memory_utilization:.2f}. "
+                "Try raising --gpu-memory-utilization or lowering --max-num-batched-tokens."
+            )
+        memory_limited_blocks = available_kv_bytes // bytes_per_block
+        gib = 1024**3
+        logger.info(
+            "Startup memory profile: total=%.2f GiB, free=%.2f GiB, "
+            "peak_activation=%.2f GiB, available_kv=%.2f GiB (%d blocks)",
+            total_memory / gib,
+            free_after / gib,
+            peak_activation_bytes / gib,
+            available_kv_bytes / gib,
+            memory_limited_blocks,
+        )
+        return memory_limited_blocks
 
     def _create_kv_cache(self, config: Any, max_blocks: int) -> PagedKVTensorStore:
         torch = self.torch
@@ -249,13 +344,13 @@ class TorchCausalLMBackend:
             getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
         )
         if self.device.type == "cuda":
-            free_bytes, _ = torch.cuda.mem_get_info(self.device)
             bytes_per_element = torch.empty((), dtype=self.model.dtype).element_size()
             bytes_per_block = (
                 num_layers * 2 * num_kv_heads * head_dim * block_size * bytes_per_element
             )
-            # Reserve GPU memory for dense batches, logits, and CUDA workspaces.
-            memory_limited_blocks = max(1, int(free_bytes * 0.45) // bytes_per_block)
+            memory_limited_blocks = self._determine_available_kv_memory(
+                self.max_num_batched_tokens, bytes_per_block
+            )
             max_blocks = min(max_blocks, memory_limited_blocks)
         return PagedKVTensorStore(
             torch=torch,
@@ -438,8 +533,17 @@ class TorchCausalLMBackend:
         )
 
     def release_state(self, state: object) -> None:
-        if isinstance(state, _SequenceState):
-            self.kv_cache.release(state.block_table)
+        if isinstance(state, (_SequenceState, ScheduledKVState)):
+            if not state.block_table.released:
+                self.kv_cache.release(state.block_table)
+
+    def clear_finished_requests(self, finished_req_ids: Iterable[str]) -> None:
+        """Evict finished or preempted requests from persistent GPU batch buffers."""
+        ids = tuple(finished_req_ids)
+        if not ids:
+            return
+        self._input_batch.clear_finished(ids)
+        self.clear_prev_sampled(ids)
 
     def clear_prev_sampled(self, request_ids: Sequence[str]) -> None:
         """Drop GPU references to cached sampled tokens for finished or preempted requests."""
@@ -457,6 +561,7 @@ class TorchCausalLMBackend:
 
     def release_kv_cache_storage(self) -> None:
         """Return KV backing memory when an owning Engine shuts down."""
+        self._input_batch.reset()
         self._prev_sampled_tokens.clear()
         self._last_sampled_tensor = None
         self._last_sampled_req_ids = []
@@ -518,6 +623,9 @@ class TorchCausalLMBackend:
                     value = torch.empty_like(key)
                 else:
                     key, value = self.kv_cache.gather_layer(table, layer_idx)
+                    if key.size(2) > length:
+                        key = key[:, :, :length, :]
+                        value = value[:, :, :length, :]
                 missing = width - length
                 if missing:
                     padding = (0, 0, missing, 0) if pad_left else (0, 0, 0, missing)
@@ -595,7 +703,7 @@ class TorchCausalLMBackend:
             raise RequestBatchError(row, "token ID is outside the model vocabulary")
         table = None
         if state is not None:
-            if not isinstance(state, _SequenceState):
+            if not isinstance(state, (_SequenceState, ScheduledKVState)):
                 raise RequestBatchError(row, "invalid sequence state")
             table = state.block_table
         if match is not None:
@@ -721,14 +829,65 @@ class TorchCausalLMBackend:
                     src_t = torch.tensor(src_indices, dtype=torch.int64, device=self.device)
                 target_1d.scatter_(0, dst_t, src_tensor[src_t])
 
+    def _has_scheduler_managed_tables(self, rows: Sequence[BatchInput]) -> bool:
+        managed = [row.block_table is not None for row in rows]
+        if any(managed) and not all(managed):
+            bad_row = managed.index(False)
+            raise RequestBatchError(
+                bad_row, "cannot mix scheduler-allocated and backend-allocated rows in one batch"
+            )
+        return all(managed)
+
+    def _validate_managed_rows(
+        self,
+        rows: Sequence[BatchInput],
+        *,
+        require_nonempty_history: bool = False,
+    ) -> tuple[list[BlockTable], list[int], list[int]]:
+        tables: list[BlockTable] = []
+        old_lengths: list[int] = []
+        query_lengths: list[int] = []
+        for idx, row in enumerate(rows):
+            table = self._validate_row(
+                idx,
+                row.tokens,
+                row.state,
+                None,
+                request_id=row.request_id,
+                placeholder_input=row.placeholder_input,
+            )
+            if table is None:
+                table = row.block_table
+            if table is None:
+                raise RequestBatchError(idx, "missing scheduler-allocated KV block table")
+            try:
+                self.kv_cache.manager.validate_table(table)
+            except ValueError as exc:
+                raise RequestBatchError(idx, str(exc)) from exc
+            count = len(row.tokens)
+            if row.old_token_count < 0 or row.old_token_count + count != table.token_count:
+                raise RequestBatchError(
+                    idx, "scheduler block table token_count does not match scheduled range"
+                )
+            if require_nonempty_history and row.old_token_count == 0:
+                raise RequestBatchError(idx, "decode requires a nonempty sequence state")
+            tables.append(table)
+            old_lengths.append(row.old_token_count)
+            query_lengths.append(count)
+        return tables, old_lengths, query_lengths
+
     def execute_batch_async(
         self,
         rows: Sequence[BatchInput],
         *,
         prefill_backend: str = "packed",
+        finished_req_ids: Iterable[str] = (),
     ) -> AsyncTorchBatchOutput:
         """Launch a batch on-device and initiate non-blocking D2H copy of sampled tokens."""
+        finished = tuple(finished_req_ids)
         if not rows:
+            if finished:
+                self.clear_finished_requests(finished)
             return AsyncTorchBatchOutput(
                 torch=self.torch,
                 states=[],
@@ -741,35 +900,45 @@ class TorchCausalLMBackend:
         if all(row.decode for row in rows) and (
             not packed or (self.device.type == "cuda" and paged_forward.triton is not None)
         ):
-            return self._decode_step_async(rows)
+            return self._decode_step_async(rows, finished_req_ids=finished)
         if packed:
-            return self._execute_packed_async(rows)
+            return self._execute_packed_async(rows, finished_req_ids=finished)
         return self._prefill_chunk_async(
             rows,
             prefill_backend="hf" if prefill_backend == "packed" else prefill_backend,
+            finished_req_ids=finished,
         )
 
-    def _execute_packed_async(self, rows: Sequence[BatchInput]) -> AsyncTorchBatchOutput:
+    def _execute_packed_async(
+        self,
+        rows: Sequence[BatchInput],
+        *,
+        finished_req_ids: Sequence[str] = (),
+    ) -> AsyncTorchBatchOutput:
         torch, device = self.torch, self.device
-        originals = [
-            self._validate_row(
-                index,
-                row.tokens,
-                row.state,
-                row.prefix_match,
-                request_id=row.request_id,
-                placeholder_input=row.placeholder_input,
-            )
-            for index, row in enumerate(rows)
-        ]
-        old_lengths = [table.token_count if table is not None else 0 for table in originals]
-        query_lengths = [len(row.tokens) for row in rows]
-        with self._execution_scope(), self.kv_cache.manager.reserve_batch(
-            zip(originals, query_lengths),
-        ) as tables, torch.inference_mode():
-            context = paged_forward.prepare_packed_batch(self, tables, old_lengths, query_lengths)
-            self._paged_context = context
-            starts = context["query_start_loc"]
+        scheduler_managed = self._has_scheduler_managed_tables(rows)
+        if scheduler_managed:
+            managed_tables, old_lengths, query_lengths = self._validate_managed_rows(rows)
+            originals: list[BlockTable | None] = list(managed_tables)
+            batch_ctx = nullcontext(managed_tables)
+        else:
+            originals = [
+                self._validate_row(
+                    index,
+                    row.tokens,
+                    row.state,
+                    row.prefix_match,
+                    request_id=row.request_id,
+                    placeholder_input=row.placeholder_input,
+                )
+                for index, row in enumerate(rows)
+            ]
+            old_lengths = [table.token_count if table is not None else 0 for table in originals]
+            query_lengths = [len(row.tokens) for row in rows]
+            batch_ctx = self.kv_cache.manager.reserve_batch(zip(originals, query_lengths))
+
+        with self._execution_scope(), batch_ctx as tables, torch.inference_mode():
+            starts = list(accumulate(query_lengths, initial=0))
             flat_tokens: list[int] = []
             placeholder_targets: list[tuple[int, str]] = []
             for row, start in zip(rows, starts):
@@ -778,18 +947,77 @@ class TorchCausalLMBackend:
                     placeholder_targets.append((start, row.request_id))
                 else:
                     flat_tokens.extend(row.tokens)
-            input_ids = torch.tensor(flat_tokens, dtype=torch.long, device=device)
-            self._patch_placeholder_tokens(input_ids, placeholder_targets)
             positions = list(
                 chain.from_iterable(
                     range(old, old + count) for old, count in zip(old_lengths, query_lengths)
                 )
             )
-            position_ids = torch.tensor(positions, dtype=torch.long, device=device)
             ends = starts[1:]
             sampled_positions = [end - 1 for row, end in zip(rows, ends) if row.sample]
             sampled_req_ids = [row.request_id for row in rows if row.sample]
-            logits_indices = torch.tensor(sampled_positions, dtype=torch.long, device=device)
+
+            if scheduler_managed and all(row.request_id for row in rows):
+                self._input_batch.update_states(rows, finished_req_ids)
+                decode_rows_list: list[int] = []
+                tiles_list: list[tuple[int, int]] = []
+                use_triton = device.type == "cuda" and paged_forward.triton is not None
+                if use_triton:
+                    for row_idx, count in enumerate(query_lengths):
+                        if count == 1:
+                            decode_rows_list.append(row_idx)
+                        else:
+                            tiles_list.extend(
+                                (row_idx, start)
+                                for start in range(0, count, self.paged_prefill_block_m)
+                            )
+                staged = self._input_batch.stage_packed_inputs(
+                    num_reqs=len(rows),
+                    flat_tokens=flat_tokens,
+                    positions=positions,
+                    old_lengths=old_lengths,
+                    query_lengths=query_lengths,
+                    query_start_loc=starts,
+                    seq_lengths=[table.token_count for table in tables],
+                    sampled_positions=sampled_positions,
+                    decode_rows=decode_rows_list if use_triton else None,
+                )
+                context: dict[str, Any] = {
+                    "mode": "packed",
+                    "packed": True,
+                    "tables": tables,
+                    "old_lengths": old_lengths,
+                    "query_lengths": query_lengths,
+                    "query_start_loc": starts,
+                    "cache_slots": staged["cache_slots"],
+                    "page_table": staged["page_table"],
+                    "lengths": staged["lengths"],
+                }
+                if use_triton:
+                    context["decode_rows"] = staged["decode_rows"]
+                    context["tiles"] = (
+                        torch.tensor(tiles_list, dtype=torch.int32, device=device)
+                        if tiles_list
+                        else None
+                    )
+                    context["query_start_loc_tensor"] = staged["query_start_loc_tensor"]
+                    if tiles_list:
+                        context["old_lengths_tensor"] = staged["old_lengths_tensor"]
+                self._paged_context = context
+                input_ids = staged["input_ids"]
+                position_ids = staged["position_ids"]
+                logits_indices = staged["logits_indices"]
+            else:
+                if finished_req_ids:
+                    self.clear_finished_requests(finished_req_ids)
+                context = paged_forward.prepare_packed_batch(
+                    self, tables, old_lengths, query_lengths
+                )
+                self._paged_context = context
+                input_ids = torch.tensor(flat_tokens, dtype=torch.long, device=device)
+                position_ids = torch.tensor(positions, dtype=torch.long, device=device)
+                logits_indices = torch.tensor(sampled_positions, dtype=torch.long, device=device)
+
+            self._patch_placeholder_tokens(input_ids, placeholder_targets)
             result = self.model(
                 input_ids=input_ids,
                 position_ids=position_ids,
@@ -801,10 +1029,16 @@ class TorchCausalLMBackend:
                 raise BackendFatalError("model returned the wrong number of packed logits")
             sampled_tensor = result.logits.argmax(dim=-1) if sampled_positions else None
             self._record_sampled_tokens(sampled_req_ids, sampled_tensor)
-            states: list[object] = [
-                _SequenceState(original if original is not None else table)
-                for original, table in zip(originals, tables)
-            ]
+            if scheduler_managed:
+                states: list[object] = [
+                    row.state if row.state is not None else ScheduledKVState(table)
+                    for row, table in zip(rows, tables)
+                ]
+            else:
+                states = [
+                    _SequenceState(original if original is not None else table)
+                    for original, table in zip(originals, tables)
+                ]
         return AsyncTorchBatchOutput(
             torch=torch,
             states=states,
@@ -819,6 +1053,7 @@ class TorchCausalLMBackend:
         rows: Sequence[BatchInput],
         *,
         prefill_backend: str = "hf",
+        finished_req_ids: Sequence[str] = (),
     ) -> AsyncTorchBatchOutput:
         batch_size = len(rows)
         chunk_lengths = [len(row.tokens) for row in rows]
@@ -834,27 +1069,38 @@ class TorchCausalLMBackend:
         )
         use_paged_prefill = prefill_backend == "triton_paged"
         torch = self.torch
-        originals = [
-            self._validate_row(
-                idx,
-                row.tokens,
-                row.state,
-                row.prefix_match,
-                request_id=row.request_id,
-                placeholder_input=row.placeholder_input,
-            )
-            for idx, row in enumerate(rows)
-        ]
-        old_lengths = [table.token_count if table is not None else 0 for table in originals]
+        scheduler_managed = self._has_scheduler_managed_tables(rows)
+        if scheduler_managed:
+            managed_tables, old_lengths, _ = self._validate_managed_rows(rows)
+            originals: list[BlockTable | None] = list(managed_tables)
+            batch_ctx = nullcontext(managed_tables)
+        else:
+            originals = [
+                self._validate_row(
+                    idx,
+                    row.tokens,
+                    row.state,
+                    row.prefix_match,
+                    request_id=row.request_id,
+                    placeholder_input=row.placeholder_input,
+                )
+                for idx, row in enumerate(rows)
+            ]
+            old_lengths = [table.token_count if table is not None else 0 for table in originals]
+            batch_ctx = self.kv_cache.manager.reserve_batch(zip(originals, chunk_lengths))
+
         max_past = max(old_lengths)
         safe_chunks = [[0] if row.placeholder_input else row.tokens for row in rows]
         placeholder_targets = [
             (idx, row.request_id) for idx, row in enumerate(rows) if row.placeholder_input
         ]
 
-        with self._execution_scope(), self.kv_cache.manager.reserve_batch(
-            zip(originals, chunk_lengths),
-        ) as tables:
+        if scheduler_managed and all(row.request_id for row in rows):
+            self._input_batch.update_states(rows, finished_req_ids)
+        elif finished_req_ids:
+            self.clear_finished_requests(finished_req_ids)
+
+        with self._execution_scope(), batch_ctx as tables:
             past_key_values = None
             if use_paged_prefill:
                 self._paged_context = paged_forward.prepare_padded_prefill(
@@ -912,10 +1158,16 @@ class TorchCausalLMBackend:
                         length=chunk_length,
                     )
             self._record_sampled_tokens(sampled_req_ids, sampled_tensor)
-            states_out: list[object] = [
-                _SequenceState(original if original is not None else table)
-                for original, table in zip(originals, tables)
-            ]
+            if scheduler_managed:
+                states_out: list[object] = [
+                    row.state if row.state is not None else ScheduledKVState(table)
+                    for row, table in zip(rows, tables)
+                ]
+            else:
+                states_out = [
+                    _SequenceState(original if original is not None else table)
+                    for original, table in zip(originals, tables)
+                ]
         return AsyncTorchBatchOutput(
             torch=torch,
             states=states_out,
@@ -925,40 +1177,73 @@ class TorchCausalLMBackend:
             copy_stream=self._async_output_copy_stream,
         )
 
-    def _decode_step_async(self, rows: Sequence[BatchInput]) -> AsyncTorchBatchOutput:
-        originals: list[BlockTable] = []
+    def _decode_step_async(
+        self,
+        rows: Sequence[BatchInput],
+        *,
+        finished_req_ids: Sequence[str] = (),
+    ) -> AsyncTorchBatchOutput:
+        scheduler_managed = self._has_scheduler_managed_tables(rows)
         tokens: list[int] = []
         placeholder_targets: list[tuple[int, str]] = []
-        for idx, row in enumerate(rows):
-            table = self._validate_row(
-                idx,
-                row.tokens,
-                row.state,
-                None,
-                request_id=row.request_id,
-                placeholder_input=row.placeholder_input,
+        if scheduler_managed:
+            managed_tables, lengths, _ = self._validate_managed_rows(
+                rows, require_nonempty_history=True
             )
-            if table is None or table.token_count == 0:
-                raise RequestBatchError(idx, "decode requires a nonempty sequence state")
-            originals.append(table)
+            originals = managed_tables
+            batch_ctx = nullcontext(managed_tables)
+        else:
+            originals = []
+            for idx, row in enumerate(rows):
+                table = self._validate_row(
+                    idx,
+                    row.tokens,
+                    row.state,
+                    None,
+                    request_id=row.request_id,
+                    placeholder_input=row.placeholder_input,
+                )
+                if table is None or table.token_count == 0:
+                    raise RequestBatchError(idx, "decode requires a nonempty sequence state")
+                originals.append(table)
+            lengths = [table.token_count for table in originals]
+            batch_ctx = self.kv_cache.manager.reserve_batch([(table, 1) for table in originals])
+
+        for idx, row in enumerate(rows):
             if row.placeholder_input:
                 tokens.append(0)
                 placeholder_targets.append((idx, row.request_id))
             else:
                 tokens.append(int(row.tokens[0]))
 
-        lengths = [table.token_count for table in originals]
+        use_persistent = scheduler_managed and all(row.request_id for row in rows)
+        if use_persistent:
+            self._input_batch.update_states(rows, finished_req_ids)
+        elif finished_req_ids:
+            self.clear_finished_requests(finished_req_ids)
+
         patch_fn = (
             (lambda target_1d: self._patch_placeholder_tokens(target_1d, placeholder_targets))
             if placeholder_targets
             else None
         )
-        with self._execution_scope(), self.kv_cache.manager.reserve_batch(
-            [(table, 1) for table in originals]
-        ) as working:
+        with self._execution_scope(), batch_ctx as working:
             if self._paged_decode_enabled:
+                staged_inputs = None
+                if use_persistent and (
+                    self._decode_graph is None or self._attention_output_capture is not None
+                ):
+                    staged_inputs = self._input_batch.stage_decode_inputs(
+                        tokens=tokens,
+                        old_lengths=lengths,
+                        seq_lengths=[table.token_count for table in working],
+                    )
                 sampled_tensor = self._decode_step_paged_tensor(
-                    tokens, working, lengths, patch_input_ids=patch_fn
+                    tokens,
+                    working,
+                    lengths,
+                    patch_input_ids=patch_fn,
+                    staged_inputs=staged_inputs,
                 )
             else:
                 sampled_tensor = self._decode_step_dense_tensor(
@@ -967,7 +1252,10 @@ class TorchCausalLMBackend:
             if sampled_tensor.shape[0] != len(rows):
                 raise BackendFatalError("model returned the wrong decode batch size")
             self._record_sampled_tokens([row.request_id for row in rows], sampled_tensor)
-            states_out: list[object] = [row.state for row in rows]
+            states_out: list[object] = [
+                row.state if row.state is not None else ScheduledKVState(table)
+                for row, table in zip(rows, working)
+            ]
         return AsyncTorchBatchOutput(
             torch=self.torch,
             states=states_out,
@@ -984,6 +1272,7 @@ class TorchCausalLMBackend:
         lengths: list[int],
         *,
         patch_input_ids: Any | None = None,
+        staged_inputs: dict[str, Any] | None = None,
     ) -> Any:
         """Replay the batch's CUDA Graph or eager paged decode and return GPU token IDs."""
         if self._decode_graph is not None and self._attention_output_capture is None:
@@ -997,7 +1286,12 @@ class TorchCausalLMBackend:
                     self._attention_calls[name] += 1
                 return result
         return paged_forward.decode_step_paged_tensor(
-            self, tokens, tables, lengths, patch_input_ids=patch_input_ids
+            self,
+            tokens,
+            tables,
+            lengths,
+            patch_input_ids=patch_input_ids,
+            staged_inputs=staged_inputs,
         )
 
     def _decode_step_dense_tensor(
@@ -1049,10 +1343,19 @@ class TorchCausalLMBackend:
         rows: Sequence[BatchInput],
         *,
         prefill_backend: str = "packed",
+        finished_req_ids: Iterable[str] = (),
     ) -> list[tuple[int | None, object, bool]]:
         """Run a token batch using packed native Qwen3 or a compatible backend."""
         if not rows:
+            if finished_req_ids:
+                self.clear_finished_requests(finished_req_ids)
             return []
+        if self._has_scheduler_managed_tables(rows):
+            return self.execute_batch_async(
+                rows,
+                prefill_backend=prefill_backend,
+                finished_req_ids=finished_req_ids,
+            ).get_output()
         packed = prefill_backend == "packed" and self._supports_packed_forward
         if all(row.decode for row in rows) and (
             not packed or (self.device.type == "cuda" and paged_forward.triton is not None)

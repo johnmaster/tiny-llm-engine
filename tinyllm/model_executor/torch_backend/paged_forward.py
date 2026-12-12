@@ -351,15 +351,44 @@ def decode_step_paged_tensor(
     old_lengths: list[int],
     *,
     patch_input_ids: Callable[[Any], None] | None = None,
+    staged_inputs: dict[str, Any] | None = None,
 ) -> Any:
     """Run adapter-backed decode and return sampled token IDs on the backend device."""
     torch = backend.torch
+    packed = backend._supports_packed_forward
+    if staged_inputs is not None:
+        ids = staged_inputs["input_ids"]
+        positions = staged_inputs["position_ids"]
+        if patch_input_ids is not None:
+            patch_input_ids(ids)
+        if not packed:
+            ids, positions = ids.unsqueeze(1), positions.unsqueeze(1)
+        context: dict[str, Any] = {
+            "mode": "packed_decode" if packed else "decode",
+            "packed": packed,
+            "tables": tables,
+            "old_lengths": old_lengths,
+            "query_lengths": [1] * len(tables),
+            "page_table": staged_inputs["page_table"],
+            "lengths": staged_inputs["lengths"],
+        }
+        if packed:
+            context["cache_slots"] = staged_inputs["cache_slots"]
+        elif (
+            backend.device.type == "cuda"
+            and getattr(backend.torch.ops.tinyllm_cuda, "reshape_and_cache", None) is not None
+        ):
+            context["cache_slots"] = staged_inputs["cache_slots"].unsqueeze(1)
+        backend._paged_context = context
+        try:
+            return decode_tokens(backend, ids, positions)
+        finally:
+            backend._paged_context = None
 
     ids = torch.tensor(tokens, dtype=torch.long, device=backend.device)
     if patch_input_ids is not None:
         patch_input_ids(ids)
     positions = torch.tensor(old_lengths, dtype=torch.long, device=backend.device)
-    packed = backend._supports_packed_forward
     if not packed:
         ids, positions = ids.unsqueeze(1), positions.unsqueeze(1)
     backend._paged_context = {

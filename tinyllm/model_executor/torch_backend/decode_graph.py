@@ -22,6 +22,9 @@ class _CapturedBatch:
     output: Any
     token_data: Any
     page_data: Any
+    token_data_cpu: tuple[Any, Any]
+    page_data_cpu: tuple[Any, Any]
+    stage_slot: int = 0
 
 
 class PagedDecodeGraph:
@@ -78,14 +81,14 @@ class PagedDecodeGraph:
             tables,
             positions,
         )
-        capture.token_data.copy_(
-            torch.tensor(token_data, dtype=torch.int64, device="cpu", pin_memory=True),
-            non_blocking=True,
-        )
-        capture.page_data.copy_(
-            torch.tensor(page_data, dtype=torch.int32, device="cpu", pin_memory=True),
-            non_blocking=True,
-        )
+        slot = capture.stage_slot
+        token_cpu = capture.token_data_cpu[slot]
+        page_cpu = capture.page_data_cpu[slot]
+        token_cpu.copy_(torch.tensor(token_data, dtype=torch.int64))
+        page_cpu.copy_(torch.tensor(page_data, dtype=torch.int32))
+        capture.token_data.copy_(token_cpu, non_blocking=True)
+        capture.page_data.copy_(page_cpu, non_blocking=True)
+        capture.stage_slot = slot ^ 1
 
     def _layer_pages(self, tables: Sequence[BlockTable]) -> tuple[tuple[Any, Any], ...]:
         """Commit backing memory for the step before launching any graph work."""
@@ -128,7 +131,30 @@ class PagedDecodeGraph:
         finally:
             backend._paged_context = None
             current_stream.wait_stream(stream)
-        return _CapturedBatch(graph, output, token_data, page_data)
+        return _CapturedBatch(
+            graph=graph,
+            output=output,
+            token_data=token_data,
+            page_data=page_data,
+            token_data_cpu=(
+                torch.zeros((3, batch_size), dtype=torch.int64, device="cpu", pin_memory=True),
+                torch.zeros((3, batch_size), dtype=torch.int64, device="cpu", pin_memory=True),
+            ),
+            page_data_cpu=(
+                torch.zeros(
+                    batch_size * (self.max_pages + 1),
+                    dtype=torch.int32,
+                    device="cpu",
+                    pin_memory=True,
+                ),
+                torch.zeros(
+                    batch_size * (self.max_pages + 1),
+                    dtype=torch.int32,
+                    device="cpu",
+                    pin_memory=True,
+                ),
+            ),
+        )
 
     def run_tensor(
         self,

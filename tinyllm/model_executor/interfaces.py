@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from ..kv_cache import PrefixMatch
+from ..kv_cache import BlockTable, PrefixMatch
 
 
 class RequestBatchError(ValueError):
@@ -34,6 +34,17 @@ def is_eos_token(token: int, eos_token_id: int | Sequence[int] | None) -> bool:
     return token == eos_token_id
 
 
+@dataclass
+class ScheduledKVState:
+    """Request KV block table ownership managed directly by the scheduler."""
+
+    block_table: BlockTable
+
+    @property
+    def token_count(self) -> int:
+        return self.block_table.token_count
+
+
 @dataclass(frozen=True)
 class BatchInput:
     """One request's token slice, state, and sampling and decode hints."""
@@ -45,6 +56,10 @@ class BatchInput:
     decode: bool
     request_id: str = ""
     placeholder_input: bool = False
+    block_table: BlockTable | None = None
+    new_block_ids: tuple[int, ...] = ()
+    old_token_count: int = 0
+    resumed_from_preemption: bool = False
 
 
 class AsyncBatchOutput(Protocol):

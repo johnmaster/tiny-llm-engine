@@ -93,6 +93,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="enable CUDA Graph replay for native Qwen3 paged decode",
     )
     parser.add_argument(
+        "--gpu-memory-utilization",
+        type=float,
+        default=EngineConfig.gpu_memory_utilization,
+        help="fraction of total GPU memory available for model, activations, and KV cache (default: %(default)s)",
+    )
+    parser.add_argument(
         "--dtype", choices=("auto", "float16", "bfloat16", "float32"), default="auto"
     )
     parser.add_argument(
@@ -118,6 +124,7 @@ def _engine_config(args: argparse.Namespace) -> EngineConfig:
         prefill_backend=args.prefill_backend,
         enable_prefix_caching=args.enable_prefix_caching,
         max_prefix_cache_blocks=args.max_prefix_cache_blocks,
+        gpu_memory_utilization=args.gpu_memory_utilization,
     )
 
 
@@ -135,6 +142,8 @@ def _create_backend(args: argparse.Namespace, config: EngineConfig) -> ModelBack
         attention_backend=args.attention_backend,
         max_num_seqs=config.max_num_seqs,
         max_model_len=config.max_model_len,
+        max_num_batched_tokens=config.max_num_batched_tokens,
+        gpu_memory_utilization=config.gpu_memory_utilization,
         enable_cuda_graph_decode=args.cuda_graph_decode,
     )
     model_class = type(backend.model)

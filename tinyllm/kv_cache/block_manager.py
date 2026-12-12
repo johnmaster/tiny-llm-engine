@@ -8,7 +8,7 @@ must be copied before writing (copy-on-write).
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
@@ -213,6 +213,79 @@ class PagedKVCacheManager:
             table.block_ids.extend(reserved)
             table.token_count = new_count
             return table
+
+    def allocate_slots(
+        self,
+        table: BlockTable | None,
+        num_new_tokens: int,
+    ) -> tuple[BlockTable, list[BlockId], bool]:
+        """Allocate KV blocks for ``num_new_tokens`` directly from the scheduler.
+
+        Returns ``(block_table, appended_block_ids, cow_copied)``. When ``table``
+        is ``None``, creates a new ``BlockTable`` and returns all its block IDs as
+        ``appended_block_ids``. Mutates an existing ``table`` in place.
+        """
+        if num_new_tokens <= 0:
+            raise ValueError("num_new_tokens must be positive")
+        with self._lock:
+            if table is not None:
+                self._validate_table(table)
+            extra, shared_tail = self._append_requirements(table, num_new_tokens)
+            need = extra + int(shared_tail is not None)
+            reserved = self._take_blocks(need) if need else []
+            cow_copied = False
+            try:
+                available = iter(reserved)
+                new_tail: BlockId | None = None
+                if shared_tail is not None:
+                    source, valid_tokens = shared_tail
+                    if self._copy_block is None:
+                        raise RuntimeError("copy-on-write needs a copy_block callback")
+                    new_tail = next(available)
+                    self._copy_block(source, new_tail, valid_tokens)
+                    cow_copied = True
+                appended = [next(available) for _ in range(extra)]
+            except Exception:
+                self._return_unpublished(reserved)
+                raise
+
+            if table is None:
+                return BlockTable(appended, num_new_tokens, self._owner), list(appended), False
+
+            if shared_tail is not None:
+                assert new_tail is not None
+                table.block_ids[-1] = new_tail
+                self._release_block(shared_tail[0])
+            table.block_ids.extend(appended)
+            table.token_count += num_new_tokens
+            return table, appended, cow_copied
+
+    def rollback_slots(
+        self,
+        table: BlockTable,
+        previous_token_count: int,
+        appended_blocks: Sequence[BlockId],
+        *,
+        created_table: bool = False,
+    ) -> None:
+        """Undo a scheduler ``allocate_slots`` call after an unlaunched batch failure."""
+        with self._lock:
+            if table.released:
+                return
+            self._validate_table(table)
+            if created_table:
+                for block_id in reversed(table.block_ids):
+                    self._release_block(block_id)
+                table._released = True
+                return
+            num_added = len(appended_blocks)
+            if num_added:
+                if table.block_ids[-num_added:] != list(appended_blocks):
+                    raise ValueError("rollback block IDs do not match table tail")
+                del table.block_ids[-num_added:]
+                for block_id in reversed(appended_blocks):
+                    self._release_block(block_id)
+            table.token_count = previous_token_count
 
     def _append_requirements(
         self,

@@ -24,6 +24,7 @@ class EngineConfig:
     cache_aware_admission_threshold: float = 0.5
     async_scheduling: bool = True
     scheduling_policy: str = "fcfs"
+    gpu_memory_utilization: float = 0.85
 
     def __post_init__(self) -> None:
         if self.scheduling_policy not in SCHEDULING_POLICIES:
@@ -49,3 +50,5 @@ class EngineConfig:
         watermark = self.kv_admission_watermark_blocks
         if watermark is not None and watermark < 0:
             raise ValueError("kv_admission_watermark_blocks cannot be negative")
+        if not 0 < self.gpu_memory_utilization <= 1:
+            raise ValueError("gpu_memory_utilization must be in (0, 1]")

@@ -10,7 +10,7 @@ from typing import Any
 
 from ..config import EngineConfig
 from ..core import Request, RequestStatus
-from ..kv_cache import ExactPrefixCache, KVBatchCapacityError
+from ..kv_cache import ExactPrefixCache, KVBatchCapacityError, KVCacheOutOfBlocks, PrefixMatch
 from ..model_executor.interfaces import (
     PLACEHOLDER_TOKEN_ID,
     AsyncBatchOutput,
@@ -19,9 +19,10 @@ from ..model_executor.interfaces import (
     BatchInput,
     ModelBackend,
     RequestBatchError,
+    ScheduledKVState,
     is_eos_token,
 )
-from .output import SchedulerOutput
+from .output import SchedulerOutput, SlotAllocationRecord
 
 
 _PREFILL_SUCCESSES_BEFORE_GROWTH = 3
@@ -42,6 +43,7 @@ class Scheduler:
         self._replay_count = 0
         self._sched_step_seq = 0
         self._processed_step_seq = 0
+        self._finished_req_ids: set[str] = set()
         self._lock = RLock()
         # Serialize scheduler steps and backend calls. _lock only protects
         # scheduler state and is deliberately released around model execution.
@@ -50,6 +52,9 @@ class Scheduler:
         self._backend_error: str | None = None
         manager = getattr(getattr(backend, "kv_cache", None), "manager", None)
         self._kv_manager = manager
+        self._scheduler_allocates_kv = bool(
+            manager is not None and getattr(backend, "scheduler_managed_kv", False)
+        )
         watermark = self.config.kv_admission_watermark_blocks
         if watermark is None:
             pool_blocks = manager.num_blocks if manager is not None else 0
@@ -63,9 +68,9 @@ class Scheduler:
         )
 
     def has_requests(self) -> bool:
-        """Return whether there are any waiting or running requests."""
+        """Return whether there are waiting, running, or un-flushed finished requests."""
         with self._lock:
-            return bool(self._waiting or self._running)
+            return bool(self._waiting or self._running or self._finished_req_ids)
 
     def add_request(self, prompt: str, max_tokens: int = 32, *, priority: int = 0) -> Request:
         """Validate and tokenize a prompt, then enqueue it under the scheduling policy.
@@ -159,6 +164,15 @@ class Scheduler:
                     req.status = RequestStatus.CANCELLED
                     req.error = req.error or "engine shutdown"
 
+    def _flush_finished_req_ids(self) -> None:
+        if not self._finished_req_ids:
+            return
+        finished = set(self._finished_req_ids)
+        self._finished_req_ids.clear()
+        clear_finished = getattr(self.backend, "clear_finished_requests", None)
+        if clear_finished is not None:
+            clear_finished(finished)
+
     def finish_shutdown(self) -> None:
         """Release all request-owned state after scheduler execution has stopped."""
         # Engine shutdown joins its worker first; this also waits for any
@@ -170,15 +184,24 @@ class Scheduler:
                 self._running.clear()
                 for req in pending:
                     self._cancel_request(req, "engine shutdown")
+                self._flush_finished_req_ids()
 
     def schedule(self) -> SchedulerOutput:
         """Plan one batch of tokens and optimistically advance scheduled progress."""
         with self._lock:
             if self._closed and not self._running:
+                self._flush_finished_req_ids()
                 return SchedulerOutput(sched_step_seq=self._sched_step_seq)
             self._prune_running()
 
-            scheduled, remaining_tokens, reserved, preempted = self._schedule_running()
+            allocations: dict[str, SlotAllocationRecord] = {}
+            new_block_ids: dict[str, tuple[int, ...]] = {}
+            replaced_rows: set[str] = set()
+            scheduled, remaining_tokens, reserved, preempted = self._schedule_running(
+                allocations=allocations,
+                new_block_ids=new_block_ids,
+                replaced_rows=replaced_rows,
+            )
             resuming: set[str] = set()
             if (
                 remaining_tokens
@@ -186,14 +209,35 @@ class Scheduler:
                 and not self._closed
                 and len(self._running) < self.max_num_seqs
             ):
-                resuming = self._admit_waiting(scheduled, remaining_tokens, reserved)
+                resuming = self._admit_waiting(
+                    scheduled,
+                    remaining_tokens,
+                    reserved,
+                    allocations=allocations,
+                    new_block_ids=new_block_ids,
+                    replaced_rows=replaced_rows,
+                )
 
             requests = [req for req in self._running if req.request_id in scheduled]
             if not requests:
+                self._flush_finished_req_ids()
                 return SchedulerOutput(sched_step_seq=self._sched_step_seq)
 
-            rows = [self._batch_input(req, scheduled[req.request_id]) for req in requests]
+            rows = [
+                self._batch_input(
+                    req,
+                    scheduled[req.request_id],
+                    allocation=allocations.get(req.request_id),
+                    new_blocks=new_block_ids.get(req.request_id, ()),
+                    resumed_from_preemption=(
+                        req.request_id in resuming or req.request_id in replaced_rows
+                    ),
+                )
+                for req in requests
+            ]
             total_tokens = sum(scheduled[req.request_id] for req in requests)
+            finished_req_ids = set(self._finished_req_ids)
+            self._finished_req_ids.clear()
             self._sched_step_seq += 1
             scheduler_output = SchedulerOutput(
                 sched_step_seq=self._sched_step_seq,
@@ -202,9 +246,63 @@ class Scheduler:
                 rows=rows,
                 resuming=resuming,
                 total_num_scheduled_tokens=total_tokens,
+                new_block_ids=new_block_ids,
+                finished_req_ids=finished_req_ids,
+                allocations=allocations,
             )
             self._update_after_schedule(scheduler_output)
             return scheduler_output
+
+    def _allocate_slots_for_request(
+        self,
+        req: Request,
+        count: int,
+        *,
+        is_new: bool,
+        allocations: dict[str, SlotAllocationRecord],
+        new_block_ids: dict[str, tuple[int, ...]],
+        replaced_rows: set[str],
+    ) -> None:
+        """Allocate physical KV blocks directly in the scheduler (vLLM style)."""
+        manager = self._kv_manager
+        assert manager is not None
+        had_prefix_match = req.state is None and req.prefix_match is not None
+        existing_table = getattr(req.state, "block_table", None)
+        if existing_table is None and req.prefix_match is not None:
+            existing_table = req.prefix_match.block_table
+        previous_token_count = existing_table.token_count if existing_table is not None else 0
+        created_table = existing_table is None
+        table, appended, cow_copied = manager.allocate_slots(existing_table, count)
+        req.state = ScheduledKVState(table)
+        req.prefix_match = None
+        allocations[req.request_id] = SlotAllocationRecord(
+            table=table,
+            previous_token_count=previous_token_count,
+            appended_block_ids=tuple(appended),
+            created_table=created_table,
+            had_prefix_match=had_prefix_match,
+        )
+        if is_new or cow_copied:
+            new_block_ids[req.request_id] = tuple(table.block_ids)
+            if cow_copied:
+                replaced_rows.add(req.request_id)
+        else:
+            new_block_ids[req.request_id] = tuple(appended)
+
+    def _rollback_allocation(self, req: Request, record: SlotAllocationRecord | None) -> None:
+        if record is None or self._kv_manager is None:
+            return
+        self._kv_manager.rollback_slots(
+            record.table,
+            record.previous_token_count,
+            record.appended_block_ids,
+            created_table=record.created_table,
+        )
+        if record.created_table:
+            req.state = None
+        elif record.had_prefix_match:
+            req.state = None
+            req.prefix_match = PrefixMatch(record.previous_token_count, record.table)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         """Advance request token progress right after scheduling (vLLM style)."""
@@ -221,25 +319,62 @@ class Scheduler:
         req.num_in_flight_tokens = max(0, req.num_in_flight_tokens - count)
 
     def _rollback_scheduled_output(self, scheduler_output: SchedulerOutput) -> None:
+        if scheduler_output.finished_req_ids:
+            self._finished_req_ids.update(scheduler_output.finished_req_ids)
         for req, row in zip(scheduler_output.requests, scheduler_output.rows):
             self._rollback_scheduled_row(req, row)
+            self._rollback_allocation(req, scheduler_output.allocations.get(req.request_id))
 
     def _on_batch_launched(
         self,
         requests: Sequence[Request],
         rows: Sequence[BatchInput],
         states: Sequence[object],
+        *,
+        resuming: set[str] | None = None,
     ) -> None:
         """Commit KV state ownership immediately after backend launch succeeds."""
+        resuming_ids = resuming or set()
         for req, row, state in zip(requests, rows, states):
             if req.status not in (RequestStatus.RUNNING, RequestStatus.CANCELLED):
                 continue
             if req.status == RequestStatus.RUNNING:
-                if req.state is None and req.output_tokens:
+                is_first_replay = (
+                    (req.request_id in resuming_ids)
+                    if self._scheduler_allocates_kv
+                    else (req.state is None)
+                )
+                if is_first_replay and req.output_tokens:
                     self._replay_count += 1
                 req.prefill_chunks += int(not row.decode)
             req.state = state
             req.prefix_match = None
+
+    def _call_backend_async(self, scheduler_output: SchedulerOutput) -> AsyncBatchOutput:
+        if self._scheduler_allocates_kv:
+            return self.backend.execute_batch_async(
+                scheduler_output.rows,
+                prefill_backend=self.config.prefill_backend,
+                finished_req_ids=scheduler_output.finished_req_ids,
+            )
+        return self.backend.execute_batch_async(
+            scheduler_output.rows,
+            prefill_backend=self.config.prefill_backend,
+        )
+
+    def _call_backend_sync(
+        self,
+        rows: Sequence[BatchInput],
+        *,
+        finished_req_ids: set[str] | None = None,
+    ) -> list[tuple[int | None, object, bool]]:
+        if self._scheduler_allocates_kv:
+            return self.backend.execute_batch(
+                rows,
+                prefill_backend=self.config.prefill_backend,
+                finished_req_ids=finished_req_ids or set(),
+            )
+        return self.backend.execute_batch(rows, prefill_backend=self.config.prefill_backend)
 
     def launch_batch_async(
         self,
@@ -258,9 +393,7 @@ class Scheduler:
             return None
         with self._step_lock:
             try:
-                async_output = self.backend.execute_batch_async(
-                    scheduler_output.rows, prefill_backend=self.config.prefill_backend
-                )
+                async_output = self._call_backend_async(scheduler_output)
             except BackendFatalError as exc:
                 with self._lock:
                     self._rollback_scheduled_output(scheduler_output)
@@ -285,7 +418,12 @@ class Scheduler:
                 return None
 
             with self._lock:
-                self._on_batch_launched(scheduler_output.requests, scheduler_output.rows, states)
+                self._on_batch_launched(
+                    scheduler_output.requests,
+                    scheduler_output.rows,
+                    states,
+                    resuming=scheduler_output.resuming,
+                )
             return async_output
 
     def finish_batch_async(
@@ -401,8 +539,8 @@ class Scheduler:
     def _execute_sync_output(self, scheduler_output: SchedulerOutput) -> None:
         """Execute a scheduled batch synchronously with split/retry recovery."""
         try:
-            outputs = self.backend.execute_batch(
-                scheduler_output.rows, prefill_backend=self.config.prefill_backend
+            outputs = self._call_backend_sync(
+                scheduler_output.rows, finished_req_ids=scheduler_output.finished_req_ids
             )
         except BackendFatalError as exc:
             with self._lock:
@@ -423,7 +561,12 @@ class Scheduler:
 
         with self._lock:
             states = [state for _, state, _ in outputs]
-            self._on_batch_launched(scheduler_output.requests, scheduler_output.rows, states)
+            self._on_batch_launched(
+                scheduler_output.requests,
+                scheduler_output.rows,
+                states,
+                resuming=scheduler_output.resuming,
+            )
         self.update_from_output(scheduler_output, outputs)
 
     def _recover_failed_batch(
@@ -467,10 +610,53 @@ class Scheduler:
             sub_batch = [req for req in pending.pop() if req.status == RequestStatus.RUNNING]
             if not sub_batch:
                 continue
+            sub_allocs: dict[str, SlotAllocationRecord] = {}
+            sub_new_blocks: dict[str, tuple[int, ...]] = {}
+            sub_replaced: set[str] = set()
             with self._lock:
+                if self._scheduler_allocates_kv:
+                    alloc_failed: Exception | None = None
+                    allocated_reqs: list[Request] = []
+                    for req in sub_batch:
+                        try:
+                            self._allocate_slots_for_request(
+                                req,
+                                scheduled[req.request_id],
+                                is_new=(req.state is None),
+                                allocations=sub_allocs,
+                                new_block_ids=sub_new_blocks,
+                                replaced_rows=sub_replaced,
+                            )
+                            allocated_reqs.append(req)
+                        except KVCacheOutOfBlocks as exc:
+                            alloc_failed = KVBatchCapacityError(str(exc))
+                            break
+                    if alloc_failed is not None:
+                        for done_req in allocated_reqs:
+                            self._rollback_allocation(done_req, sub_allocs.get(done_req.request_id))
+                        if len(sub_batch) > 1:
+                            mid = len(sub_batch) // 2
+                            pending.extend((sub_batch[mid:], sub_batch[:mid]))
+                        else:
+                            self._handle_single_retry_error(
+                                sub_batch[0], scheduled, alloc_failed, deferred, pending
+                            )
+                        continue
                 sub_rows = [
-                    self._batch_input(req, scheduled[req.request_id]) for req in sub_batch
+                    self._batch_input(
+                        req,
+                        scheduled[req.request_id],
+                        allocation=sub_allocs.get(req.request_id),
+                        new_blocks=sub_new_blocks.get(req.request_id, ()),
+                        resumed_from_preemption=(
+                            req.request_id in scheduler_output.resuming
+                            or req.request_id in sub_replaced
+                        ),
+                    )
+                    for req in sub_batch
                 ]
+                sub_finished = set(self._finished_req_ids)
+                self._finished_req_ids.clear()
                 sub_output = SchedulerOutput(
                     sched_step_seq=self._sched_step_seq,
                     requests=sub_batch,
@@ -478,12 +664,13 @@ class Scheduler:
                     rows=sub_rows,
                     resuming=scheduler_output.resuming,
                     total_num_scheduled_tokens=sum(len(row.tokens) for row in sub_rows),
+                    new_block_ids=sub_new_blocks,
+                    finished_req_ids=sub_finished,
+                    allocations=sub_allocs,
                 )
                 self._update_after_schedule(sub_output)
             try:
-                outputs = self.backend.execute_batch(
-                    sub_rows, prefill_backend=self.config.prefill_backend
-                )
+                outputs = self._call_backend_sync(sub_rows, finished_req_ids=sub_finished)
             except RequestBatchError as exc:
                 with self._lock:
                     self._rollback_scheduled_output(sub_output)
@@ -520,7 +707,9 @@ class Scheduler:
                 break
             with self._lock:
                 states = [state for _, state, _ in outputs]
-                self._on_batch_launched(sub_batch, sub_rows, states)
+                self._on_batch_launched(
+                    sub_batch, sub_rows, states, resuming=scheduler_output.resuming
+                )
             self.update_from_output(sub_output, outputs)
 
         with self._lock:
@@ -576,8 +765,14 @@ class Scheduler:
                 self._cancel_request(req, req.error)
         self._running = [req for req in self._running if req.status == RequestStatus.RUNNING]
 
-    def _schedule_running(self) -> tuple[dict[str, int], int, int, bool]:
-        """Plan ready decodes before other running work and budget the KV pages."""
+    def _schedule_running(
+        self,
+        *,
+        allocations: dict[str, SlotAllocationRecord],
+        new_block_ids: dict[str, tuple[int, ...]],
+        replaced_rows: set[str],
+    ) -> tuple[dict[str, int], int, int, bool]:
+        """Plan ready decodes before other running work and allocate/budget KV pages."""
         manager = self._kv_manager
         scheduled: dict[str, int] = {}
         token_budget = self.config.max_num_batched_tokens
@@ -610,6 +805,36 @@ class Scheduler:
             if count <= 0:
                 pending.popleft()
                 continue
+            if self._scheduler_allocates_kv:
+                try:
+                    self._allocate_slots_for_request(
+                        req,
+                        count,
+                        is_new=(req.state is None),
+                        allocations=allocations,
+                        new_block_ids=new_block_ids,
+                        replaced_rows=replaced_rows,
+                    )
+                except KVCacheOutOfBlocks:
+                    victim = self._preempt_running()
+                    token_budget += scheduled.pop(victim.request_id, 0)
+                    allocations.pop(victim.request_id, None)
+                    new_block_ids.pop(victim.request_id, None)
+                    replaced_rows.discard(victim.request_id)
+                    preempted = True
+                    if victim is req:
+                        break
+                    continue
+                except ValueError as exc:
+                    self._running.remove(req)
+                    self._fail_requests([req], exc)
+                    pending.popleft()
+                    continue
+                scheduled[req.request_id] = count
+                token_budget -= count
+                pending.popleft()
+                continue
+
             try:
                 blocks = self._append_blocks(req, count)
             except ValueError as exc:
@@ -707,7 +932,14 @@ class Scheduler:
             self._fail_requests([req], error)
 
     @staticmethod
-    def _batch_input(req: Request, count: int) -> BatchInput:
+    def _batch_input(
+        req: Request,
+        count: int,
+        *,
+        allocation: SlotAllocationRecord | None = None,
+        new_blocks: tuple[int, ...] = (),
+        resumed_from_preemption: bool = False,
+    ) -> BatchInput:
         start = req.num_computed_tokens
         end = start + count
         total = req.num_tokens_with_placeholders
@@ -723,7 +955,12 @@ class Scheduler:
             decode = True
         else:
             tokens = req.token_slice(start, end)
-            decode = sample and count == 1 and bool(req.output_tokens) and req.state is not None
+            has_existing_state = (
+                (not allocation.created_table and not allocation.had_prefix_match)
+                if allocation is not None
+                else (req.state is not None)
+            )
+            decode = sample and count == 1 and bool(req.output_tokens) and has_existing_state
         return BatchInput(
             tokens,
             req.state,
@@ -732,6 +969,10 @@ class Scheduler:
             decode,
             request_id=req.request_id,
             placeholder_input=placeholder_input,
+            block_table=allocation.table if allocation is not None else None,
+            new_block_ids=new_blocks,
+            old_token_count=allocation.previous_token_count if allocation is not None else start,
+            resumed_from_preemption=resumed_from_preemption,
         )
 
     def _apply_output(
@@ -831,7 +1072,14 @@ class Scheduler:
         return (tokens + block_size - 1) // block_size
 
     def _admit_waiting(
-        self, scheduled: dict[str, int], token_budget: int, reserved: int
+        self,
+        scheduled: dict[str, int],
+        token_budget: int,
+        reserved: int,
+        *,
+        allocations: dict[str, SlotAllocationRecord],
+        new_block_ids: dict[str, tuple[int, ...]],
+        replaced_rows: set[str],
     ) -> set[str]:
         """Admit requests in policy order and return the IDs admitted for replay."""
         # Keep the underlying arrival order for requests left waiting after this step.
@@ -850,13 +1098,30 @@ class Scheduler:
                 continue
             if allocation is None:
                 break
-            self._waiting.remove(req)
             count, blocks = allocation
+            if self._scheduler_allocates_kv:
+                try:
+                    self._allocate_slots_for_request(
+                        req,
+                        count,
+                        is_new=True,
+                        allocations=allocations,
+                        new_block_ids=new_block_ids,
+                        replaced_rows=replaced_rows,
+                    )
+                except KVCacheOutOfBlocks:
+                    self._release_request_state(req)
+                    req.num_computed_tokens = 0
+                    req.prefix_cached_tokens = 0
+                    req._cached_prefix_blocks = 0
+                    break
+            else:
+                reserved += blocks
+            self._waiting.remove(req)
             if req.status == RequestStatus.PREEMPTED:
                 resuming.add(req.request_id)
             req.status = RequestStatus.RUNNING
             self._running.append(req)
-            reserved += blocks
             scheduled[req.request_id] = count
             token_budget -= count
         return resuming
@@ -964,6 +1229,7 @@ class Scheduler:
         clear_prev = getattr(self.backend, "clear_prev_sampled", None)
         if clear_prev is not None:
             clear_prev((req.request_id,))
+        self._finished_req_ids.add(req.request_id)
 
         state_table = getattr(req.state, "block_table", None)
         match_table = getattr(req.prefix_match, "block_table", None)
@@ -982,17 +1248,28 @@ class Scheduler:
         if state is not None:
             if state_table is not None:
                 req.released_block_ids = list(state_table.block_ids)
-            release_state = getattr(self.backend, "release_state", None)
-            if release_state is not None:
-                try:
-                    release_state(state)
-                except Exception as exc:
-                    errors.append(exc)
-                    if manager is not None and state_table is not None and not state_table.released:
-                        try:
-                            manager.release(state_table)
-                        except Exception as fallback_exc:
-                            errors.append(fallback_exc)
+            if isinstance(state, ScheduledKVState):
+                if manager is not None and not state.block_table.released:
+                    try:
+                        manager.release(state.block_table)
+                    except Exception as exc:
+                        errors.append(exc)
+            else:
+                release_state = getattr(self.backend, "release_state", None)
+                if release_state is not None:
+                    try:
+                        release_state(state)
+                    except Exception as exc:
+                        errors.append(exc)
+                        if (
+                            manager is not None
+                            and state_table is not None
+                            and not state_table.released
+                        ):
+                            try:
+                                manager.release(state_table)
+                            except Exception as fallback_exc:
+                                errors.append(fallback_exc)
         if errors:
             raise RuntimeError("; ".join(str(error) for error in errors))
 

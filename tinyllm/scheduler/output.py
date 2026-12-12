@@ -5,7 +5,19 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ..core import Request
+from ..kv_cache import BlockTable
 from ..model_executor.interfaces import BatchInput
+
+
+@dataclass(frozen=True)
+class SlotAllocationRecord:
+    """Rollback metadata for scheduler-owned KV block allocations."""
+
+    table: BlockTable
+    previous_token_count: int
+    appended_block_ids: tuple[int, ...]
+    created_table: bool
+    had_prefix_match: bool
 
 
 @dataclass
@@ -18,6 +30,9 @@ class SchedulerOutput:
     rows: list[BatchInput] = field(default_factory=list)
     resuming: set[str] = field(default_factory=set)
     total_num_scheduled_tokens: int = 0
+    new_block_ids: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    finished_req_ids: set[str] = field(default_factory=set)
+    allocations: dict[str, SlotAllocationRecord] = field(default_factory=dict, repr=False)
 
     @property
     def is_empty(self) -> bool:
