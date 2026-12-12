@@ -28,23 +28,23 @@ if triton is not None:
         out_ptr,
         request_rows_ptr,
         query_start_loc_ptr,
-        q_stride_b: tl.constexpr,
-        q_stride_h: tl.constexpr,
-        k_stride_p: tl.constexpr,
-        k_stride_t: tl.constexpr,
-        k_stride_h: tl.constexpr,
-        v_stride_p: tl.constexpr,
-        v_stride_t: tl.constexpr,
-        v_stride_h: tl.constexpr,
-        table_stride_b: tl.constexpr,
-        table_stride_p: tl.constexpr,
-        out_stride_b: tl.constexpr,
-        out_stride_h: tl.constexpr,
+        q_stride_b,
+        q_stride_h,
+        k_stride_p,
+        k_stride_t,
+        k_stride_h,
+        v_stride_p,
+        v_stride_t,
+        v_stride_h,
+        table_stride_b,
+        table_stride_p,
+        out_stride_b,
+        out_stride_h,
         query_heads: tl.constexpr,
         kv_heads: tl.constexpr,
         head_dim: tl.constexpr,
         page_size: tl.constexpr,
-        scale: tl.constexpr,
+        scale,
         BLOCK_T: tl.constexpr,
         BLOCK_D: tl.constexpr,
         PACKED: tl.constexpr,
@@ -121,27 +121,27 @@ if triton is not None:
         mid_lse_ptr,
         request_rows_ptr,
         query_start_loc_ptr,
-        q_stride_b: tl.constexpr,
-        q_stride_h: tl.constexpr,
-        k_stride_p: tl.constexpr,
-        k_stride_t: tl.constexpr,
-        k_stride_h: tl.constexpr,
-        v_stride_p: tl.constexpr,
-        v_stride_t: tl.constexpr,
-        v_stride_h: tl.constexpr,
-        table_stride_b: tl.constexpr,
-        table_stride_p: tl.constexpr,
-        mid_stride_b: tl.constexpr,
-        mid_stride_h: tl.constexpr,
-        mid_stride_s: tl.constexpr,
-        lse_stride_b: tl.constexpr,
-        lse_stride_h: tl.constexpr,
+        q_stride_b,
+        q_stride_h,
+        k_stride_p,
+        k_stride_t,
+        k_stride_h,
+        v_stride_p,
+        v_stride_t,
+        v_stride_h,
+        table_stride_b,
+        table_stride_p,
+        mid_stride_b,
+        mid_stride_h,
+        mid_stride_s,
+        lse_stride_b,
+        lse_stride_h,
         query_heads: tl.constexpr,
         kv_heads: tl.constexpr,
         head_dim: tl.constexpr,
         page_size: tl.constexpr,
-        scale: tl.constexpr,
-        NUM_SPLITS: tl.constexpr,
+        scale,
+        num_splits,
         BLOCK_T: tl.constexpr,
         BLOCK_D: tl.constexpr,
         PACKED: tl.constexpr,
@@ -159,7 +159,7 @@ if triton is not None:
         seq_len = tl.load(length_ptr + request)
 
         num_blocks = tl.cdiv(seq_len, BLOCK_T)
-        blocks_per_split = tl.cdiv(num_blocks, NUM_SPLITS)
+        blocks_per_split = tl.cdiv(num_blocks, num_splits)
         split_start_block = split_id * blocks_per_split
         split_end_block = tl.minimum(split_start_block + blocks_per_split, num_blocks)
         split_start = split_start_block * BLOCK_T
@@ -231,15 +231,15 @@ if triton is not None:
         out_ptr,
         request_rows_ptr,
         query_start_loc_ptr,
-        mid_stride_b: tl.constexpr,
-        mid_stride_h: tl.constexpr,
-        mid_stride_s: tl.constexpr,
-        lse_stride_b: tl.constexpr,
-        lse_stride_h: tl.constexpr,
-        out_stride_b: tl.constexpr,
-        out_stride_h: tl.constexpr,
+        mid_stride_b,
+        mid_stride_h,
+        mid_stride_s,
+        lse_stride_b,
+        lse_stride_h,
+        out_stride_b,
+        out_stride_h,
         head_dim: tl.constexpr,
-        NUM_SPLITS: tl.constexpr,
+        num_splits,
         BLOCK_D: tl.constexpr,
         PACKED: tl.constexpr,
     ):
@@ -254,7 +254,7 @@ if triton is not None:
         global_sum = tl.full((), 0.0, tl.float32)
         acc = tl.full((BLOCK_D,), 0.0, tl.float32)
 
-        for split_id in range(0, NUM_SPLITS):
+        for split_id in range(0, num_splits):
             lse = tl.load(
                 mid_lse_ptr + req_prog * lse_stride_b + query_head * lse_stride_h + split_id
             )
@@ -290,26 +290,26 @@ if triton is not None:
         query_length_ptr,
         tiles_ptr,
         out_ptr,
-        q_stride_b: tl.constexpr,
-        q_stride_h: tl.constexpr,
-        q_stride_q: tl.constexpr,
-        k_stride_p: tl.constexpr,
-        k_stride_t: tl.constexpr,
-        k_stride_h: tl.constexpr,
-        v_stride_p: tl.constexpr,
-        v_stride_t: tl.constexpr,
-        v_stride_h: tl.constexpr,
-        table_stride_b: tl.constexpr,
-        table_stride_p: tl.constexpr,
-        out_stride_b: tl.constexpr,
-        out_stride_h: tl.constexpr,
-        out_stride_q: tl.constexpr,
-        query_width: tl.constexpr,
+        q_stride_b,
+        q_stride_h,
+        q_stride_q,
+        k_stride_p,
+        k_stride_t,
+        k_stride_h,
+        v_stride_p,
+        v_stride_t,
+        v_stride_h,
+        table_stride_b,
+        table_stride_p,
+        out_stride_b,
+        out_stride_h,
+        out_stride_q,
+        query_width,
         query_heads: tl.constexpr,
         kv_heads: tl.constexpr,
         head_dim: tl.constexpr,
         page_size: tl.constexpr,
-        scale: tl.constexpr,
+        scale,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
@@ -429,18 +429,24 @@ if triton is not None:
             )
 
 
+MAX_DECODE_KV_SPLITS = 4
+
+
 def choose_decode_num_kv_splits(batch_size: int, query_heads: int) -> int:
-    """Choose a static power-of-2 Split-KV factor for FlashDecoding (CUDA Graph safe)."""
-    parallelism = max(1, batch_size * query_heads)
-    if parallelism >= 512:
-        return 1
+    """Choose a bucket-aligned, bounded Split-KV factor for FlashDecoding.
+
+    Bucketing ``batch_size`` to its power-of-2 CUDA Graph bucket ensures eager
+    and CUDA Graph decode always select the exact same split count (avoiding
+    graph/eager divergence on non-power-of-2 batches), while capping splits at
+    ``MAX_DECODE_KV_SPLITS`` prevents over-splitting on small/short decode batches.
+    """
+    bucket = 1 << (max(1, batch_size) - 1).bit_length()
+    parallelism = max(1, bucket * max(1, query_heads))
     if parallelism >= 256:
-        return 2
-    if parallelism >= 128:
-        return 4
+        return 1
     if parallelism >= 64:
-        return 8
-    return 16
+        return 2
+    return MAX_DECODE_KV_SPLITS
 
 
 def paged_decode_attention(

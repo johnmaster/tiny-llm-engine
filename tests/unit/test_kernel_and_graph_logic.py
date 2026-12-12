@@ -57,17 +57,25 @@ class _FakeOOMError(RuntimeError):
 
 
 class KernelAndGraphLogicTest(TestCase):
-    def test_choose_decode_num_kv_splits_is_static_power_of_two(self):
-        self.assertEqual(choose_decode_num_kv_splits(1, 32), 16)
-        self.assertEqual(choose_decode_num_kv_splits(2, 32), 8)
-        self.assertEqual(choose_decode_num_kv_splits(4, 32), 4)
-        self.assertEqual(choose_decode_num_kv_splits(8, 32), 2)
+    def test_choose_decode_num_kv_splits_is_bucket_aligned_and_bounded(self):
+        # Small batches are capped at 4 splits to avoid empty-split overhead on short sequences.
+        self.assertEqual(choose_decode_num_kv_splits(1, 32), 4)
+        self.assertEqual(choose_decode_num_kv_splits(2, 32), 2)
+        # Non-power-of-2 eager batch sizes align with their power-of-2 CUDA Graph bucket!
+        self.assertEqual(
+            choose_decode_num_kv_splits(3, 32), choose_decode_num_kv_splits(4, 32)
+        )
+        self.assertEqual(choose_decode_num_kv_splits(4, 32), 2)
+        self.assertEqual(
+            choose_decode_num_kv_splits(5, 32), choose_decode_num_kv_splits(8, 32)
+        )
+        self.assertEqual(choose_decode_num_kv_splits(8, 32), 1)
         self.assertEqual(choose_decode_num_kv_splits(16, 32), 1)
-        self.assertEqual(choose_decode_num_kv_splits(32, 32), 1)
         for batch in (1, 2, 3, 5, 8, 16, 64):
             splits = choose_decode_num_kv_splits(batch, 32)
             self.assertEqual(splits & (splits - 1), 0)
             self.assertGreaterEqual(splits, 1)
+            self.assertLessEqual(splits, 4)
 
     def test_choose_piecewise_bucket_bounds(self):
         self.assertIsNone(choose_piecewise_bucket(0, 64))
@@ -179,3 +187,43 @@ class KernelAndGraphLogicTest(TestCase):
         graph.reset()
         self.assertEqual(graph._captures, {})
         self.assertEqual(graph._disabled_sizes, set())
+
+    def test_attention_output_capture_clones_before_in_place_fused_norm(self):
+        from tinyllm.model_executor.torch_backend.backend import TorchCausalLMBackend
+
+        class _FakeTensor:
+            def __init__(self, values: list[float]) -> None:
+                self.values = values
+
+            def detach(self) -> "_FakeTensor":
+                return self
+
+            def clone(self) -> "_FakeTensor":
+                return _FakeTensor(list(self.values))
+
+        hooks = []
+
+        class _FakeAttn:
+            def __init__(self) -> None:
+                self.config = SimpleNamespace(_attn_implementation="sdpa")
+
+            def register_forward_hook(self, fn) -> None:
+                hooks.append(fn)
+
+        backend = object.__new__(TorchCausalLMBackend)
+        backend.torch = SimpleNamespace(Tensor=_FakeTensor)
+        backend._paged_context = None
+        backend.model_adapter = SimpleNamespace(
+            name="qwen3",
+            find_attention_modules=lambda _model: [("layers.0.self_attn", _FakeAttn())],
+        )
+        backend.model = SimpleNamespace()
+        backend._configure_attention_layers("sdpa")
+
+        captured = {}
+        backend._attention_output_capture = captured
+        attn_out = _FakeTensor([1.0, 2.0, 3.0])
+        hooks[0](None, (), (attn_out, None))
+        # Simulate fused_add_rms_norm overwriting attention_output in place.
+        attn_out.values[:] = [9.0, 9.0, 9.0]
+        self.assertEqual(captured["layers.0.self_attn"].values, [1.0, 2.0, 3.0])

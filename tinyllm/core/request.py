@@ -41,6 +41,7 @@ class Request:
     _prefill_chunk_limit: int | None = field(default=None, init=False, repr=False)
     _prefill_full_chunk_streak: int = field(default=0, init=False, repr=False)
     _last_sched_seq: int = field(default=0, init=False, repr=False)
+    _sync_block_table: bool = field(default=False, init=False, repr=False)
 
     @property
     def num_tokens(self) -> int:

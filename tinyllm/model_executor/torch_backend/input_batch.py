@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from ..interfaces import BatchInput
@@ -316,6 +317,16 @@ class GPUInputBatch:
         self.decode_rows = CpuGpuBuffer(
             torch, (self.max_num_seqs,), dtype=torch.int32, device=device
         )
+        initial_tiles = max(1, (self.max_num_batched_tokens + 15) // 16 + self.max_num_seqs)
+        self.tiles = CpuGpuBuffer(
+            torch, (initial_tiles, 2), dtype=torch.int32, device=device
+        )
+        self.patch_dst_indices = CpuGpuBuffer(
+            torch, (self.max_num_seqs,), dtype=torch.int64, device=device
+        )
+        self.patch_src_indices = CpuGpuBuffer(
+            torch, (self.max_num_seqs,), dtype=torch.int64, device=device
+        )
 
     @property
     def num_reqs(self) -> int:
@@ -336,6 +347,44 @@ class GPUInputBatch:
             self.torch, (new_cap,), dtype=self.torch.int64, device=self.device
         )
         self.max_num_batched_tokens = new_cap
+
+    def _ensure_tile_capacity(self, num_tiles: int) -> None:
+        if num_tiles <= self.tiles.shape[0]:
+            return
+        new_cap = max(num_tiles, self.tiles.shape[0] * 2)
+        self.tiles = CpuGpuBuffer(
+            self.torch, (new_cap, 2), dtype=self.torch.int32, device=self.device
+        )
+
+    def _ensure_patch_capacity(self, num_indices: int) -> None:
+        if num_indices <= self.patch_dst_indices.shape[0]:
+            return
+        new_cap = max(num_indices, self.patch_dst_indices.shape[0] * 2)
+        self.patch_dst_indices = CpuGpuBuffer(
+            self.torch, (new_cap,), dtype=self.torch.int64, device=self.device
+        )
+        self.patch_src_indices = CpuGpuBuffer(
+            self.torch, (new_cap,), dtype=self.torch.int64, device=self.device
+        )
+
+    def stage_patch_indices(
+        self,
+        dst_positions: Sequence[int],
+        src_indices: Sequence[int],
+    ) -> tuple[Any, Any]:
+        """Stage placeholder scatter index tensors via pre-allocated pinned buffers."""
+        count = len(dst_positions)
+        self._ensure_patch_capacity(count)
+        self.patch_dst_indices.cpu[:count] = self.torch.tensor(
+            dst_positions, dtype=self.torch.int64
+        )
+        self.patch_src_indices.cpu[:count] = self.torch.tensor(
+            src_indices, dtype=self.torch.int64
+        )
+        return (
+            self.patch_dst_indices.copy_to_gpu(count),
+            self.patch_src_indices.copy_to_gpu(count),
+        )
 
     def add_request(self, req_id: str, block_ids: Sequence[int]) -> int:
         if req_id in self.req_id_to_index:
@@ -426,17 +475,55 @@ class GPUInputBatch:
                 cur_idx = self.add_request(req_id, block_ids)
             else:
                 cur_idx = self.req_id_to_index[req_id]
-                if row.resumed_from_preemption and row.block_table is not None:
+                cur_count = self.block_table.num_blocks_per_row[cur_idx]
+                if row.block_table is not None and (
+                    row.resumed_from_preemption
+                    or row.old_token_count == 0
+                    or cur_count + len(row.new_block_ids) != row.block_table.num_blocks
+                ):
                     self.block_table.add_row(row.block_table.block_ids, cur_idx)
                 elif row.new_block_ids:
                     self.block_table.append_row(row.new_block_ids, cur_idx)
                 elif (
                     row.block_table is not None
-                    and self.block_table.num_blocks_per_row[cur_idx] != row.block_table.num_blocks
+                    and cur_count != row.block_table.num_blocks
                 ):
                     self.block_table.add_row(row.block_table.block_ids, cur_idx)
             if cur_idx != target_idx:
                 self.swap_states(target_idx, cur_idx)
+
+    def _snapshot_state(self) -> tuple[list[str | None], list[list[int]]]:
+        active_slots = len(self._req_ids)
+        return (
+            list(self._req_ids),
+            [list(self.block_table.row_blocks[i]) for i in range(active_slots)],
+        )
+
+    def _restore_state(self, snapshot: tuple[list[str | None], list[list[int]]]) -> None:
+        saved_req_ids, saved_row_blocks = snapshot
+        self._req_ids = list(saved_req_ids)
+        self.req_id_to_index = {
+            req_id: idx for idx, req_id in enumerate(saved_req_ids) if req_id is not None
+        }
+        self.block_table.reset()
+        for idx, blocks in enumerate(saved_row_blocks):
+            if blocks:
+                self.block_table.add_row(blocks, idx)
+
+    @contextmanager
+    def transaction(
+        self,
+        rows: Sequence[BatchInput],
+        finished_req_ids: Iterable[str] = (),
+    ) -> Iterator[None]:
+        """Atomically update persistent batch state, rolling back on any failure."""
+        snapshot = self._snapshot_state()
+        try:
+            self.update_states(rows, finished_req_ids)
+            yield
+        except BaseException:
+            self._restore_state(snapshot)
+            raise
 
     def stage_packed_inputs(
         self,
@@ -450,6 +537,7 @@ class GPUInputBatch:
         seq_lengths: Sequence[int],
         sampled_positions: Sequence[int],
         decode_rows: Sequence[int] | None,
+        tiles: Sequence[tuple[int, int]] | None = None,
     ) -> dict[str, Any]:
         """Stage all packed-batch metadata into pinned CPU buffers and copy non-blocking to GPU."""
         total_tokens = len(flat_tokens)
@@ -473,6 +561,14 @@ class GPUInputBatch:
             num_dec = len(decode_rows)
             self.decode_rows.cpu[:num_dec] = torch.tensor(decode_rows, dtype=torch.int32)
             decode_rows_gpu = self.decode_rows.copy_to_gpu(num_dec)
+        tiles_gpu = None
+        if tiles:
+            num_tiles = len(tiles)
+            self._ensure_tile_capacity(num_tiles)
+            self.tiles.cpu[:num_tiles, :2] = torch.tensor(
+                [list(pair) for pair in tiles], dtype=torch.int32
+            )
+            tiles_gpu = self.tiles.copy_to_gpu(num_tiles)
 
         return {
             "input_ids": self.input_ids.copy_to_gpu(total_tokens),
@@ -486,6 +582,7 @@ class GPUInputBatch:
                 num_reqs, old_lengths, query_lengths
             ),
             "decode_rows": decode_rows_gpu,
+            "tiles": tiles_gpu,
         }
 
     def stage_decode_inputs(

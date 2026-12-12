@@ -197,9 +197,13 @@ class TorchCausalLMBackend:
             gpu_memory_utilization=gpu_memory_utilization,
         )
         self.gpu_memory_utilization = gpu_memory_utilization
+        self.max_num_seqs = max_num_seqs
         self.max_model_len = max_model_len
         self.max_num_batched_tokens = max_num_batched_tokens
+        self._enable_cuda_graph_decode = enable_cuda_graph_decode
+        self._enable_piecewise_cuda_graph = enable_piecewise_cuda_graph
         self._peak_activation_bytes = 0
+        self._cudagraph_memory_bytes = 0
         self._profiled_kv_memory_bytes = 0
         self.torch = torch
         self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
@@ -290,8 +294,29 @@ class TorchCausalLMBackend:
             del output
         del input_ids, position_ids
 
+    def _estimate_cudagraph_memory_bytes(self, config: Any, bytes_per_element: int) -> int:
+        """Estimate GPU memory needed for enabled decode/piecewise CUDA Graph pools."""
+        if not self._supports_packed_forward:
+            return 0
+        total = 0
+        if self._enable_piecewise_cuda_graph:
+            profile_tokens = max(1, min(self.max_num_batched_tokens, self.max_model_len))
+            total += PiecewisePackedGraph.estimate_memory_bytes(
+                config, bytes_per_element, profile_tokens
+            )
+        if self._enable_cuda_graph_decode:
+            max_pages = (self.max_model_len + self.kv_block_size - 1) // self.kv_block_size
+            total += PagedDecodeGraph.estimate_memory_bytes(
+                config, bytes_per_element, self.max_num_seqs, max_pages
+            )
+        return total
+
     def _determine_available_kv_memory(
-        self, max_num_batched_tokens: int, bytes_per_block: int
+        self,
+        max_num_batched_tokens: int,
+        bytes_per_block: int,
+        *,
+        cudagraph_memory_bytes: int = 0,
     ) -> int:
         """Profile peak activation memory and compute KV cache byte budget (vLLM style)."""
         torch = self.torch
@@ -311,12 +336,14 @@ class TorchCausalLMBackend:
         free_after, total_memory = torch.cuda.mem_get_info(self.device)
         requested_memory = int(total_memory * self.gpu_memory_utilization)
         used_memory = total_memory - free_after
-        non_kv_memory = used_memory + peak_activation_bytes
+        headroom_bytes = peak_activation_bytes + cudagraph_memory_bytes
+        non_kv_memory = used_memory + headroom_bytes
         available_kv_bytes = min(
             requested_memory - non_kv_memory,
-            free_after - peak_activation_bytes,
+            free_after - headroom_bytes,
         )
         self._peak_activation_bytes = peak_activation_bytes
+        self._cudagraph_memory_bytes = cudagraph_memory_bytes
         self._profiled_kv_memory_bytes = max(0, available_kv_bytes)
         if available_kv_bytes < bytes_per_block:
             gib = 1024**3
@@ -324,6 +351,7 @@ class TorchCausalLMBackend:
                 "Not enough GPU memory for KV cache after startup profiling: "
                 f"total={total_memory / gib:.2f} GiB, free={free_after / gib:.2f} GiB, "
                 f"peak_activation={peak_activation_bytes / gib:.2f} GiB, "
+                f"cudagraph_reserve={cudagraph_memory_bytes / gib:.2f} GiB, "
                 f"gpu_memory_utilization={self.gpu_memory_utilization:.2f}. "
                 "Try raising --gpu-memory-utilization or lowering --max-num-batched-tokens."
             )
@@ -331,10 +359,12 @@ class TorchCausalLMBackend:
         gib = 1024**3
         logger.info(
             "Startup memory profile: total=%.2f GiB, free=%.2f GiB, "
-            "peak_activation=%.2f GiB, available_kv=%.2f GiB (%d blocks)",
+            "peak_activation=%.2f GiB, cudagraph_reserve=%.2f GiB, "
+            "available_kv=%.2f GiB (%d blocks)",
             total_memory / gib,
             free_after / gib,
             peak_activation_bytes / gib,
+            cudagraph_memory_bytes / gib,
             available_kv_bytes / gib,
             memory_limited_blocks,
         )
@@ -353,8 +383,13 @@ class TorchCausalLMBackend:
             bytes_per_block = (
                 num_layers * 2 * num_kv_heads * head_dim * block_size * bytes_per_element
             )
+            cudagraph_memory_bytes = self._estimate_cudagraph_memory_bytes(
+                config, bytes_per_element
+            )
             memory_limited_blocks = self._determine_available_kv_memory(
-                self.max_num_batched_tokens, bytes_per_block
+                self.max_num_batched_tokens,
+                bytes_per_block,
+                cudagraph_memory_bytes=cudagraph_memory_bytes,
             )
             max_blocks = min(max_blocks, memory_limited_blocks)
         return PagedKVTensorStore(
@@ -456,7 +491,10 @@ class TorchCausalLMBackend:
                 if self._attention_output_capture is not None:
                     attention_output = output[0] if isinstance(output, tuple) else output
                     if isinstance(attention_output, self.torch.Tensor):
-                        self._attention_output_capture[layer_name] = attention_output.detach()
+                        # Clone because fused_add_rms_norm updates attention_output in place.
+                        self._attention_output_capture[layer_name] = (
+                            attention_output.detach().clone()
+                        )
 
             module.register_forward_hook(count_attention_call)
 
@@ -843,9 +881,12 @@ class TorchCausalLMBackend:
                     entry[1].append(dst_pos)
                     entry[2].append(src_idx)
 
+            input_batch = getattr(self, "_input_batch", None)
             pin = self.device.type == "cuda"
             for src_tensor, dst_positions, src_indices in groups.values():
-                if pin:
+                if input_batch is not None:
+                    dst_t, src_t = input_batch.stage_patch_indices(dst_positions, src_indices)
+                elif pin:
                     dst_t = torch.tensor(dst_positions, dtype=torch.int64, pin_memory=True).to(
                         self.device, non_blocking=True
                     )
@@ -965,7 +1006,13 @@ class TorchCausalLMBackend:
             query_lengths = [len(row.tokens) for row in rows]
             batch_ctx = self.kv_cache.manager.reserve_batch(zip(originals, query_lengths))
 
-        with self._execution_scope(), batch_ctx as tables, torch.inference_mode():
+        use_persistent = scheduler_managed and all(row.request_id for row in rows)
+        input_batch_ctx = (
+            self._input_batch.transaction(rows, finished_req_ids)
+            if use_persistent
+            else nullcontext()
+        )
+        with self._execution_scope(), batch_ctx as tables, input_batch_ctx, torch.inference_mode():
             starts = list(accumulate(query_lengths, initial=0))
             flat_tokens: list[int] = []
             placeholder_targets: list[tuple[int, str]] = []
@@ -984,8 +1031,7 @@ class TorchCausalLMBackend:
             sampled_positions = [end - 1 for row, end in zip(rows, ends) if row.sample]
             sampled_req_ids = [row.request_id for row in rows if row.sample]
 
-            if scheduler_managed and all(row.request_id for row in rows):
-                self._input_batch.update_states(rows, finished_req_ids)
+            if use_persistent:
                 decode_rows_list: list[int] = []
                 tiles_list: list[tuple[int, int]] = []
                 use_triton = device.type == "cuda" and paged_forward.triton is not None
@@ -1008,6 +1054,7 @@ class TorchCausalLMBackend:
                     seq_lengths=[table.token_count for table in tables],
                     sampled_positions=sampled_positions,
                     decode_rows=decode_rows_list if use_triton else None,
+                    tiles=tiles_list if use_triton else None,
                 )
                 context: dict[str, Any] = {
                     "mode": "packed",
@@ -1022,11 +1069,7 @@ class TorchCausalLMBackend:
                 }
                 if use_triton:
                     context["decode_rows"] = staged["decode_rows"]
-                    context["tiles"] = (
-                        torch.tensor(tiles_list, dtype=torch.int32, device=device)
-                        if tiles_list
-                        else None
-                    )
+                    context["tiles"] = staged["tiles"]
                     context["query_start_loc_tensor"] = staged["query_start_loc_tensor"]
                     if tiles_list:
                         context["old_lengths_tensor"] = staged["old_lengths_tensor"]
@@ -1136,12 +1179,16 @@ class TorchCausalLMBackend:
             (idx, row.request_id) for idx, row in enumerate(rows) if row.placeholder_input
         ]
 
-        if scheduler_managed and all(row.request_id for row in rows):
-            self._input_batch.update_states(rows, finished_req_ids)
-        elif finished_req_ids:
+        use_persistent = scheduler_managed and all(row.request_id for row in rows)
+        input_batch_ctx = (
+            self._input_batch.transaction(rows, finished_req_ids)
+            if use_persistent
+            else nullcontext()
+        )
+        if not use_persistent and finished_req_ids:
             self.clear_finished_requests(finished_req_ids)
 
-        with self._execution_scope(), batch_ctx as tables:
+        with self._execution_scope(), batch_ctx as tables, input_batch_ctx:
             past_key_values = None
             if use_paged_prefill:
                 self._paged_context = paged_forward.prepare_padded_prefill(
@@ -1258,9 +1305,12 @@ class TorchCausalLMBackend:
                 tokens.append(int(row.tokens[0]))
 
         use_persistent = scheduler_managed and all(row.request_id for row in rows)
-        if use_persistent:
-            self._input_batch.update_states(rows, finished_req_ids)
-        elif finished_req_ids:
+        input_batch_ctx = (
+            self._input_batch.transaction(rows, finished_req_ids)
+            if use_persistent
+            else nullcontext()
+        )
+        if not use_persistent and finished_req_ids:
             self.clear_finished_requests(finished_req_ids)
 
         patch_fn = (
@@ -1268,7 +1318,7 @@ class TorchCausalLMBackend:
             if placeholder_targets
             else None
         )
-        with self._execution_scope(), batch_ctx as working:
+        with self._execution_scope(), batch_ctx as working, input_batch_ctx:
             if self._paged_decode_enabled:
                 staged_inputs = None
                 if use_persistent and (
@@ -1480,36 +1530,48 @@ class TorchCausalLMBackend:
         """Right-pad input chunks and mask the left padding of dense KV histories."""
         torch = self.torch
         batch_size, width = len(token_chunks), max(chunk_lengths)
-        input_ids = torch.full(
+        pin = self.device.type == "cuda"
+        input_ids_cpu = torch.full(
             (batch_size, width),
             self.tokenizer.pad_token_id,
             dtype=torch.long,
-            device=self.device,
+            device="cpu",
+            pin_memory=pin,
         )
-        position_ids = torch.zeros_like(input_ids)
-        attention_mask = None
+        position_ids_cpu = torch.zeros(
+            (batch_size, width),
+            dtype=torch.long,
+            device="cpu",
+            pin_memory=pin,
+        )
+        attention_mask_cpu = None
         if dense_past_width is not None:
-            attention_mask = torch.zeros(
+            attention_mask_cpu = torch.zeros(
                 (batch_size, dense_past_width + width),
                 dtype=torch.long,
-                device=self.device,
+                device="cpu",
+                pin_memory=pin,
             )
         for row, (chunk, old_length, chunk_length) in enumerate(
             zip(token_chunks, old_lengths, chunk_lengths)
         ):
-            input_ids[row, :chunk_length] = torch.tensor(
-                chunk, dtype=torch.long, device=self.device
-            )
-            position_ids[row, :chunk_length] = torch.arange(
+            input_ids_cpu[row, :chunk_length] = torch.tensor(chunk, dtype=torch.long)
+            position_ids_cpu[row, :chunk_length] = torch.arange(
                 old_length,
                 old_length + chunk_length,
                 dtype=torch.long,
-                device=self.device,
             )
-            if dense_past_width is not None:
+            if attention_mask_cpu is not None:
                 start = dense_past_width - old_length
                 end = dense_past_width + chunk_length
-                attention_mask[row, start:end] = 1
+                attention_mask_cpu[row, start:end] = 1
+        input_ids = input_ids_cpu.to(self.device, non_blocking=pin)
+        position_ids = position_ids_cpu.to(self.device, non_blocking=pin)
+        attention_mask = (
+            attention_mask_cpu.to(self.device, non_blocking=pin)
+            if attention_mask_cpu is not None
+            else None
+        )
         return input_ids, position_ids, attention_mask
 
     def prefill_chunk(

@@ -18,6 +18,7 @@ class SlotAllocationRecord:
     appended_block_ids: tuple[int, ...]
     created_table: bool
     had_prefix_match: bool
+    cow_copied: bool = False
 
 
 @dataclass
