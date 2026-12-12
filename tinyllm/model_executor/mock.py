@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 from collections.abc import Sequence
+from dataclasses import replace
 
 from ..kv_cache import PrefixMatch
-from .interfaces import BatchInput
+from .interfaces import AsyncBatchOutput, BatchInput, SyncBatchOutput
 
 
 _DECODE_RESPONSE = "K, this is the tiny-llm mock backend."
@@ -12,12 +13,56 @@ _DECODE_RESPONSE = "K, this is the tiny-llm mock backend."
 
 class MockBackend:
     eos_token_id: int | Sequence[int] | None = None
+    supports_async_scheduling: bool = True
+
+    def __init__(self) -> None:
+        self._prev_sampled_tokens: dict[str, int] = {}
+
+    def _prev_sampled_map(self) -> dict[str, int]:
+        mapping = self.__dict__.get("_prev_sampled_tokens")
+        if mapping is None:
+            mapping = {}
+            self._prev_sampled_tokens = mapping
+        return mapping
+
+    def clear_prev_sampled(self, request_ids: Sequence[str]) -> None:
+        mapping = self.__dict__.get("_prev_sampled_tokens")
+        if mapping is None:
+            return
+        for request_id in request_ids:
+            mapping.pop(request_id, None)
 
     def encode(self, prompt: str) -> list[int]:
         return list(prompt.encode("utf-8"))
 
     def decode(self, tokens: Sequence[int]) -> str:
         return bytes(tokens).decode("utf-8", errors="replace")
+
+    def execute_batch_async(
+        self,
+        rows: Sequence[BatchInput],
+        *,
+        prefill_backend: str = "packed",
+    ) -> AsyncBatchOutput:
+        """Resolve placeholder decode tokens from cached previous outputs."""
+        prev_tokens = self._prev_sampled_map()
+        resolved: list[BatchInput] = []
+        for row in rows:
+            if row.placeholder_input:
+                if row.request_id not in prev_tokens:
+                    raise RuntimeError(
+                        f"missing previous sampled token for placeholder request {row.request_id}"
+                    )
+                resolved.append(
+                    replace(row, tokens=[prev_tokens[row.request_id]], placeholder_input=False)
+                )
+            else:
+                resolved.append(row)
+        outputs = self.execute_batch(resolved, prefill_backend=prefill_backend)
+        for row, (token, _, _) in zip(rows, outputs):
+            if row.request_id and token is not None:
+                prev_tokens[row.request_id] = token
+        return SyncBatchOutput(outputs)
 
     def execute_batch(
         self,

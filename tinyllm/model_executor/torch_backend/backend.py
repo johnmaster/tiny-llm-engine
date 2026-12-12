@@ -39,6 +39,63 @@ class _SequenceState:
         return self.block_table.token_count
 
 
+class AsyncTorchBatchOutput:
+    """Async batch handle that copies sampled tokens off-device on a dedicated stream."""
+
+    def __init__(
+        self,
+        *,
+        torch: Any,
+        states: list[object],
+        sample_flags: list[bool],
+        sampled_token_ids: Any | None,
+        eos_token_id: int | Sequence[int] | None,
+        copy_stream: Any | None,
+    ) -> None:
+        self.states = states
+        self._sample_flags = sample_flags
+        self._eos_token_id = eos_token_id
+        self._sampled_token_ids = sampled_token_ids
+        self._sampled_cpu: Any | None = None
+        self._ready_event: Any | None = None
+        self._output: list[tuple[int | None, object, bool]] | None = None
+
+        if sampled_token_ids is not None and sampled_token_ids.numel() > 0:
+            if copy_stream is not None and sampled_token_ids.is_cuda:
+                default_stream = torch.cuda.current_stream(sampled_token_ids.device)
+                self._ready_event = torch.cuda.Event(blocking=True)
+                with torch.cuda.stream(copy_stream):
+                    copy_stream.wait_stream(default_stream)
+                    self._sampled_cpu = torch.empty(
+                        sampled_token_ids.shape,
+                        dtype=sampled_token_ids.dtype,
+                        device="cpu",
+                        pin_memory=True,
+                    )
+                    self._sampled_cpu.copy_(sampled_token_ids, non_blocking=True)
+                    self._ready_event.record()
+            else:
+                self._sampled_cpu = sampled_token_ids.to("cpu")
+
+    def get_output(self) -> list[tuple[int | None, object, bool]]:
+        if self._output is not None:
+            return self._output
+        if self._ready_event is not None:
+            self._ready_event.synchronize()
+        # Release device tensor reference once the D2H transfer has completed.
+        self._sampled_token_ids = None
+        sampled_iter = (
+            iter(self._sampled_cpu.tolist()) if self._sampled_cpu is not None else iter(())
+        )
+        outputs: list[tuple[int | None, object, bool]] = []
+        for sample, state in zip(self._sample_flags, self.states):
+            token = int(next(sampled_iter)) if sample else None
+            done = token is not None and is_eos_token(token, self._eos_token_id)
+            outputs.append((token, state, done))
+        self._output = outputs
+        return outputs
+
+
 def _validate_backend_options(
     torch: Any,
     *,
@@ -90,6 +147,8 @@ def _supports_native_qwen3(config: Any) -> bool:
 
 
 class TorchCausalLMBackend:
+    supports_async_scheduling: bool = True
+
     def __init__(
         self,
         model_name_or_path: str,
@@ -174,6 +233,12 @@ class TorchCausalLMBackend:
         if enable_cuda_graph_decode:
             graph_max_pages = min(max_pages, self.kv_cache.manager.num_blocks)
             self._decode_graph = self._make_decode_graph(graph_max_pages, max_num_seqs)
+        self._async_output_copy_stream = (
+            torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
+        )
+        self._prev_sampled_tokens: dict[str, tuple[Any, int]] = {}
+        self._last_sampled_tensor: Any = None
+        self._last_sampled_req_ids: list[str] = []
 
     def _create_kv_cache(self, config: Any, max_blocks: int) -> PagedKVTensorStore:
         torch = self.torch
@@ -376,8 +441,25 @@ class TorchCausalLMBackend:
         if isinstance(state, _SequenceState):
             self.kv_cache.release(state.block_table)
 
+    def clear_prev_sampled(self, request_ids: Sequence[str]) -> None:
+        """Drop GPU references to cached sampled tokens for finished or preempted requests."""
+        if not request_ids:
+            return
+        cleared = False
+        for request_id in request_ids:
+            if self._prev_sampled_tokens.pop(request_id, None) is not None:
+                cleared = True
+        if cleared and self._last_sampled_req_ids:
+            cleared_set = set(request_ids)
+            if any(req_id in cleared_set for req_id in self._last_sampled_req_ids):
+                self._last_sampled_tensor = None
+                self._last_sampled_req_ids = []
+
     def release_kv_cache_storage(self) -> None:
         """Return KV backing memory when an owning Engine shuts down."""
+        self._prev_sampled_tokens.clear()
+        self._last_sampled_tensor = None
+        self._last_sampled_req_ids = []
         if self._decode_graph is not None:
             self._decode_graph.reset()
         self.kv_cache.close()
@@ -491,10 +573,20 @@ class TorchCausalLMBackend:
         tokens: Sequence[int],
         state: object | None,
         match: PrefixMatch | None,
+        *,
+        request_id: str = "",
+        placeholder_input: bool = False,
     ) -> BlockTable | None:
         if len(tokens) == 0:
             raise RequestBatchError(row, "prefill chunks must contain at least one token")
-        if any(
+        if placeholder_input:
+            if len(tokens) != 1:
+                raise RequestBatchError(row, "placeholder decode input must contain one token")
+            if request_id not in self._prev_sampled_tokens:
+                raise RequestBatchError(
+                    row, f"missing cached GPU sampled token for placeholder request {request_id}"
+                )
+        elif any(
             not isinstance(token, Integral)
             or token < 0
             or (self._vocab_size is not None and token >= self._vocab_size)
@@ -564,6 +656,393 @@ class TorchCausalLMBackend:
             raise
         finally:
             self._paged_context = None
+
+    def _record_sampled_tokens(
+        self,
+        sampled_req_ids: list[str],
+        sampled_tensor: Any | None,
+    ) -> None:
+        """Cache sampled token IDs on-device for GPU-side placeholder patching next step."""
+        if sampled_tensor is None or not sampled_req_ids:
+            self._last_sampled_tensor = None
+            self._last_sampled_req_ids = []
+            return
+        self._last_sampled_tensor = sampled_tensor
+        self._last_sampled_req_ids = list(sampled_req_ids)
+        for index, request_id in enumerate(sampled_req_ids):
+            if request_id:
+                self._prev_sampled_tokens[request_id] = (sampled_tensor, index)
+
+    def _patch_placeholder_tokens(
+        self,
+        target_1d: Any,
+        placeholder_targets: Sequence[tuple[int, str]],
+    ) -> None:
+        """Copy/scatter previous step's GPU sampled tokens into ``target_1d`` without CPU sync."""
+        if not placeholder_targets:
+            return
+        torch = self.torch
+        num_targets = len(placeholder_targets)
+        last_tensor = self._last_sampled_tensor
+        with torch.no_grad():
+            if (
+                last_tensor is not None
+                and num_targets <= len(self._last_sampled_req_ids)
+                and all(
+                    pos == idx and req_id == self._last_sampled_req_ids[idx]
+                    for idx, (pos, req_id) in enumerate(placeholder_targets)
+                )
+            ):
+                target_1d[:num_targets].copy_(last_tensor[:num_targets], non_blocking=True)
+                return
+
+            groups: dict[int, tuple[Any, list[int], list[int]]] = {}
+            for dst_pos, req_id in placeholder_targets:
+                src_tensor, src_idx = self._prev_sampled_tokens[req_id]
+                key = id(src_tensor)
+                entry = groups.get(key)
+                if entry is None:
+                    groups[key] = (src_tensor, [dst_pos], [src_idx])
+                else:
+                    entry[1].append(dst_pos)
+                    entry[2].append(src_idx)
+
+            pin = self.device.type == "cuda"
+            for src_tensor, dst_positions, src_indices in groups.values():
+                if pin:
+                    dst_t = torch.tensor(dst_positions, dtype=torch.int64, pin_memory=True).to(
+                        self.device, non_blocking=True
+                    )
+                    src_t = torch.tensor(src_indices, dtype=torch.int64, pin_memory=True).to(
+                        self.device, non_blocking=True
+                    )
+                else:
+                    dst_t = torch.tensor(dst_positions, dtype=torch.int64, device=self.device)
+                    src_t = torch.tensor(src_indices, dtype=torch.int64, device=self.device)
+                target_1d.scatter_(0, dst_t, src_tensor[src_t])
+
+    def execute_batch_async(
+        self,
+        rows: Sequence[BatchInput],
+        *,
+        prefill_backend: str = "packed",
+    ) -> AsyncTorchBatchOutput:
+        """Launch a batch on-device and initiate non-blocking D2H copy of sampled tokens."""
+        if not rows:
+            return AsyncTorchBatchOutput(
+                torch=self.torch,
+                states=[],
+                sample_flags=[],
+                sampled_token_ids=None,
+                eos_token_id=self.eos_token_id,
+                copy_stream=self._async_output_copy_stream,
+            )
+        packed = prefill_backend == "packed" and self._supports_packed_forward
+        if all(row.decode for row in rows) and (
+            not packed or (self.device.type == "cuda" and paged_forward.triton is not None)
+        ):
+            return self._decode_step_async(rows)
+        if packed:
+            return self._execute_packed_async(rows)
+        return self._prefill_chunk_async(
+            rows,
+            prefill_backend="hf" if prefill_backend == "packed" else prefill_backend,
+        )
+
+    def _execute_packed_async(self, rows: Sequence[BatchInput]) -> AsyncTorchBatchOutput:
+        torch, device = self.torch, self.device
+        originals = [
+            self._validate_row(
+                index,
+                row.tokens,
+                row.state,
+                row.prefix_match,
+                request_id=row.request_id,
+                placeholder_input=row.placeholder_input,
+            )
+            for index, row in enumerate(rows)
+        ]
+        old_lengths = [table.token_count if table is not None else 0 for table in originals]
+        query_lengths = [len(row.tokens) for row in rows]
+        with self._execution_scope(), self.kv_cache.manager.reserve_batch(
+            zip(originals, query_lengths),
+        ) as tables, torch.inference_mode():
+            context = paged_forward.prepare_packed_batch(self, tables, old_lengths, query_lengths)
+            self._paged_context = context
+            starts = context["query_start_loc"]
+            flat_tokens: list[int] = []
+            placeholder_targets: list[tuple[int, str]] = []
+            for row, start in zip(rows, starts):
+                if row.placeholder_input:
+                    flat_tokens.append(0)
+                    placeholder_targets.append((start, row.request_id))
+                else:
+                    flat_tokens.extend(row.tokens)
+            input_ids = torch.tensor(flat_tokens, dtype=torch.long, device=device)
+            self._patch_placeholder_tokens(input_ids, placeholder_targets)
+            positions = list(
+                chain.from_iterable(
+                    range(old, old + count) for old, count in zip(old_lengths, query_lengths)
+                )
+            )
+            position_ids = torch.tensor(positions, dtype=torch.long, device=device)
+            ends = starts[1:]
+            sampled_positions = [end - 1 for row, end in zip(rows, ends) if row.sample]
+            sampled_req_ids = [row.request_id for row in rows if row.sample]
+            logits_indices = torch.tensor(sampled_positions, dtype=torch.long, device=device)
+            result = self.model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                use_cache=False,
+                logits_indices=logits_indices,
+                return_dict=True,
+            )
+            if result.logits.size(0) != len(sampled_positions):
+                raise BackendFatalError("model returned the wrong number of packed logits")
+            sampled_tensor = result.logits.argmax(dim=-1) if sampled_positions else None
+            self._record_sampled_tokens(sampled_req_ids, sampled_tensor)
+            states: list[object] = [
+                _SequenceState(original if original is not None else table)
+                for original, table in zip(originals, tables)
+            ]
+        return AsyncTorchBatchOutput(
+            torch=torch,
+            states=states,
+            sample_flags=[row.sample for row in rows],
+            sampled_token_ids=sampled_tensor,
+            eos_token_id=self.eos_token_id,
+            copy_stream=self._async_output_copy_stream,
+        )
+
+    def _prefill_chunk_async(
+        self,
+        rows: Sequence[BatchInput],
+        *,
+        prefill_backend: str = "hf",
+    ) -> AsyncTorchBatchOutput:
+        batch_size = len(rows)
+        chunk_lengths = [len(row.tokens) for row in rows]
+        states_in = [row.state for row in rows]
+        prefix_matches = [row.prefix_match for row in rows]
+        final_chunks = [row.sample for row in rows]
+        self._validate_prefill_chunk(
+            chunk_lengths,
+            states_in,
+            prefix_matches,
+            final_chunks,
+            prefill_backend,
+        )
+        use_paged_prefill = prefill_backend == "triton_paged"
+        torch = self.torch
+        originals = [
+            self._validate_row(
+                idx,
+                row.tokens,
+                row.state,
+                row.prefix_match,
+                request_id=row.request_id,
+                placeholder_input=row.placeholder_input,
+            )
+            for idx, row in enumerate(rows)
+        ]
+        old_lengths = [table.token_count if table is not None else 0 for table in originals]
+        max_past = max(old_lengths)
+        safe_chunks = [[0] if row.placeholder_input else row.tokens for row in rows]
+        placeholder_targets = [
+            (idx, row.request_id) for idx, row in enumerate(rows) if row.placeholder_input
+        ]
+
+        with self._execution_scope(), self.kv_cache.manager.reserve_batch(
+            zip(originals, chunk_lengths),
+        ) as tables:
+            past_key_values = None
+            if use_paged_prefill:
+                self._paged_context = paged_forward.prepare_padded_prefill(
+                    self,
+                    tables,
+                    old_lengths,
+                    chunk_lengths,
+                    None,
+                )
+            elif max_past:
+                past_key_values = self._gather_dense_cache(
+                    originals,
+                    old_lengths,
+                    max_past,
+                    pad_left=True,
+                )
+
+            input_ids, position_ids, attention_mask = self._prepare_prefill_inputs(
+                safe_chunks,
+                old_lengths,
+                chunk_lengths,
+                dense_past_width=None if use_paged_prefill else max_past,
+            )
+            if placeholder_targets:
+                self._patch_placeholder_tokens(input_ids[:, 0], placeholder_targets)
+
+            with torch.inference_mode():
+                output = self.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    use_cache=not use_paged_prefill,
+                    return_dict=True,
+                )
+            if output.logits.shape[0] != batch_size:
+                raise BackendFatalError("model returned the wrong prefill batch size")
+            logits = self._last_valid_logits(output.logits, chunk_lengths)
+            sampled_rows = [idx for idx, final in enumerate(final_chunks) if final]
+            sampled_req_ids = [rows[idx].request_id for idx in sampled_rows]
+            sampled_tensor = (
+                logits[sampled_rows].argmax(dim=-1) if sampled_rows else None
+            )
+            if not use_paged_prefill:
+                full_cache = self._legacy_cache(output.past_key_values)
+                for row_idx, (table, old_length, chunk_length) in enumerate(
+                    zip(tables, old_lengths, chunk_lengths)
+                ):
+                    self._write_dense_cache_row(
+                        table,
+                        full_cache,
+                        row=row_idx,
+                        source_start=max_past,
+                        target_start=old_length,
+                        length=chunk_length,
+                    )
+            self._record_sampled_tokens(sampled_req_ids, sampled_tensor)
+            states_out: list[object] = [
+                _SequenceState(original if original is not None else table)
+                for original, table in zip(originals, tables)
+            ]
+        return AsyncTorchBatchOutput(
+            torch=torch,
+            states=states_out,
+            sample_flags=final_chunks,
+            sampled_token_ids=sampled_tensor,
+            eos_token_id=self.eos_token_id,
+            copy_stream=self._async_output_copy_stream,
+        )
+
+    def _decode_step_async(self, rows: Sequence[BatchInput]) -> AsyncTorchBatchOutput:
+        originals: list[BlockTable] = []
+        tokens: list[int] = []
+        placeholder_targets: list[tuple[int, str]] = []
+        for idx, row in enumerate(rows):
+            table = self._validate_row(
+                idx,
+                row.tokens,
+                row.state,
+                None,
+                request_id=row.request_id,
+                placeholder_input=row.placeholder_input,
+            )
+            if table is None or table.token_count == 0:
+                raise RequestBatchError(idx, "decode requires a nonempty sequence state")
+            originals.append(table)
+            if row.placeholder_input:
+                tokens.append(0)
+                placeholder_targets.append((idx, row.request_id))
+            else:
+                tokens.append(int(row.tokens[0]))
+
+        lengths = [table.token_count for table in originals]
+        patch_fn = (
+            (lambda target_1d: self._patch_placeholder_tokens(target_1d, placeholder_targets))
+            if placeholder_targets
+            else None
+        )
+        with self._execution_scope(), self.kv_cache.manager.reserve_batch(
+            [(table, 1) for table in originals]
+        ) as working:
+            if self._paged_decode_enabled:
+                sampled_tensor = self._decode_step_paged_tensor(
+                    tokens, working, lengths, patch_input_ids=patch_fn
+                )
+            else:
+                sampled_tensor = self._decode_step_dense_tensor(
+                    tokens, originals, working, lengths, patch_input_ids=patch_fn
+                )
+            if sampled_tensor.shape[0] != len(rows):
+                raise BackendFatalError("model returned the wrong decode batch size")
+            self._record_sampled_tokens([row.request_id for row in rows], sampled_tensor)
+            states_out: list[object] = [row.state for row in rows]
+        return AsyncTorchBatchOutput(
+            torch=self.torch,
+            states=states_out,
+            sample_flags=[True] * len(rows),
+            sampled_token_ids=sampled_tensor,
+            eos_token_id=self.eos_token_id,
+            copy_stream=self._async_output_copy_stream,
+        )
+
+    def _decode_step_paged_tensor(
+        self,
+        tokens: Sequence[int],
+        tables: list[BlockTable],
+        lengths: list[int],
+        *,
+        patch_input_ids: Any | None = None,
+    ) -> Any:
+        """Replay the batch's CUDA Graph or eager paged decode and return GPU token IDs."""
+        if self._decode_graph is not None and self._attention_output_capture is None:
+            result = self._decode_graph.run_tensor(
+                tokens, tables, lengths, patch_input_ids=patch_input_ids
+            )
+            if result is not None:
+                # Python hooks run during capture, but replay only launches GPU work.
+                for layer, (name, _) in enumerate(self._attention_layers):
+                    self._paged_attention_calls[layer] += 1
+                    self._attention_calls[name] += 1
+                return result
+        return paged_forward.decode_step_paged_tensor(
+            self, tokens, tables, lengths, patch_input_ids=patch_input_ids
+        )
+
+    def _decode_step_dense_tensor(
+        self,
+        tokens: Sequence[int],
+        originals: Sequence[BlockTable],
+        working: Sequence[BlockTable],
+        lengths: list[int],
+        *,
+        patch_input_ids: Any | None = None,
+    ) -> Any:
+        torch = self.torch
+        width = max(lengths)
+        past_key_values = self._gather_dense_cache(originals, lengths, width, pad_left=False)
+
+        ids = torch.tensor(tokens, dtype=torch.long, device=self.device).unsqueeze(1)
+        if patch_input_ids is not None:
+            patch_input_ids(ids[:, 0])
+        # Right-pad shorter KV histories and assign each new token its logical position.
+        mask = torch.zeros((len(tokens), width + 1), dtype=torch.long, device=self.device)
+        for row, length in enumerate(lengths):
+            mask[row, :length] = 1
+        mask[:, width] = 1
+        positions = (mask.cumsum(dim=-1) - 1).clamp_min(0)[:, -1:]
+        with torch.inference_mode():
+            output = self.model(
+                input_ids=ids,
+                attention_mask=mask,
+                position_ids=positions,
+                past_key_values=past_key_values,
+                use_cache=True,
+                return_dict=True,
+            )
+        next_tokens = output.logits[:, -1, :].argmax(dim=-1)
+        cache = self._legacy_cache(output.past_key_values)
+        for row, (old_length, table) in enumerate(zip(lengths, working)):
+            self._write_dense_cache_row(
+                table,
+                cache,
+                row=row,
+                source_start=width,
+                target_start=old_length,
+                length=1,
+            )
+        return next_tokens
 
     def execute_batch(
         self,

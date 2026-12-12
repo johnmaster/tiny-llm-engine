@@ -344,16 +344,20 @@ def decode_tokens(backend: TorchCausalLMBackend, ids: Any, positions: Any) -> An
         return logits.argmax(dim=-1)
 
 
-def decode_step_paged(
+def decode_step_paged_tensor(
     backend: TorchCausalLMBackend,
     tokens: Sequence[int],
     tables: list[BlockTable],
     old_lengths: list[int],
-) -> list[int]:
-    """Run adapter-backed decode on the batch's reserved KV pages."""
+    *,
+    patch_input_ids: Callable[[Any], None] | None = None,
+) -> Any:
+    """Run adapter-backed decode and return sampled token IDs on the backend device."""
     torch = backend.torch
 
     ids = torch.tensor(tokens, dtype=torch.long, device=backend.device)
+    if patch_input_ids is not None:
+        patch_input_ids(ids)
     positions = torch.tensor(old_lengths, dtype=torch.long, device=backend.device)
     packed = backend._supports_packed_forward
     if not packed:
@@ -366,8 +370,16 @@ def decode_step_paged(
     }
     try:
         prepare_paged_batch(backend, backend._paged_context)
-        next_tokens = decode_tokens(backend, ids, positions)
+        return decode_tokens(backend, ids, positions)
     finally:
         backend._paged_context = None
 
-    return next_tokens.tolist()
+
+def decode_step_paged(
+    backend: TorchCausalLMBackend,
+    tokens: Sequence[int],
+    tables: list[BlockTable],
+    old_lengths: list[int],
+) -> list[int]:
+    """Run adapter-backed decode on the batch's reserved KV pages."""
+    return decode_step_paged_tensor(backend, tokens, tables, old_lengths).tolist()

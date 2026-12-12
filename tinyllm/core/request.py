@@ -24,6 +24,9 @@ class Request:
     output_tokens: list[int] = field(default_factory=list)
     prefix_cached_tokens: int = 0
     num_computed_tokens: int = 0
+    num_output_placeholders: int = 0
+    num_in_flight_tokens: int = 0
+    num_stale_output_tokens: int = 0
     prefill_chunks: int = 0
     released_block_ids: list[int] = field(default_factory=list)
     prefix_match: Any = field(default=None, repr=False)
@@ -34,12 +37,18 @@ class Request:
     priority: int = 0
     _arrival_order: int = field(default=0, init=False, repr=False, compare=False)
     _prefix_hashes: tuple[bytes, ...] = field(default=(), init=False, repr=False, compare=False)
+    _cached_prefix_blocks: int = field(default=0, init=False, repr=False)
     _prefill_chunk_limit: int | None = field(default=None, init=False, repr=False)
     _prefill_full_chunk_streak: int = field(default=0, init=False, repr=False)
+    _last_sched_seq: int = field(default=0, init=False, repr=False)
 
     @property
     def num_tokens(self) -> int:
         return len(self.prompt_tokens) + len(self.output_tokens)
+
+    @property
+    def num_tokens_with_placeholders(self) -> int:
+        return self.num_tokens + self.num_output_placeholders
 
     @property
     def prefill_cursor(self) -> int:

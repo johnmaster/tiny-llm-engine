@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -130,13 +130,15 @@ class PagedDecodeGraph:
             current_stream.wait_stream(stream)
         return _CapturedBatch(graph, output, token_data, page_data)
 
-    def run(
+    def run_tensor(
         self,
         tokens: Sequence[int],
         tables: Sequence[BlockTable],
         positions: Sequence[int],
-    ) -> list[int] | None:
-        """Replay the smallest suitable bucket against the batch's reserved KV pages."""
+        *,
+        patch_input_ids: Callable[[Any], None] | None = None,
+    ) -> Any | None:
+        """Replay the smallest suitable bucket and return sampled token IDs on GPU."""
         batch_size = len(tokens)
         if not 0 < batch_size <= self.max_batch_size:
             return None
@@ -160,7 +162,22 @@ class PagedDecodeGraph:
             self._captures[bucket] = capture
 
         self._stage_inputs(capture, tokens, tables, positions)
+        if patch_input_ids is not None:
+            patch_input_ids(capture.token_data[0])
         capture.graph.replay()
-        next_tokens = capture.output[:batch_size].tolist()
         self.replays += 1
-        return next_tokens
+        # Clone out of the static graph output buffer so the next async replay on
+        # the same bucket cannot overwrite sampled IDs before D2H / GPU scatter.
+        return capture.output[:batch_size].clone()
+
+    def run(
+        self,
+        tokens: Sequence[int],
+        tables: Sequence[BlockTable],
+        positions: Sequence[int],
+    ) -> list[int] | None:
+        """Replay the smallest suitable bucket against the batch's reserved KV pages."""
+        output = self.run_tensor(tokens, tables, positions)
+        if output is None:
+            return None
+        return output.tolist()

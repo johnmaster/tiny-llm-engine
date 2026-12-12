@@ -34,7 +34,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--async-scheduling",
         action=argparse.BooleanOptionalAction,
         default=EngineConfig.async_scheduling,
-        help="plan next-step token quotas while the backend executes (default: enabled)",
+        help="overlap next-step scheduling and GPU launch with current step execution (default: enabled)",
     )
     parser.add_argument(
         "--cache-aware-admission-window",

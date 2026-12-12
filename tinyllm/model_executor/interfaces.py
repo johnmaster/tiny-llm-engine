@@ -24,6 +24,9 @@ class BackendBatchOutOfMemory(RuntimeError):
     """Execution ran out of memory and left input state safe to retry."""
 
 
+PLACEHOLDER_TOKEN_ID = -1
+
+
 def is_eos_token(token: int, eos_token_id: int | Sequence[int] | None) -> bool:
     """Check a generated token against the backend's configured EOS IDs."""
     if isinstance(eos_token_id, Sequence):
@@ -40,6 +43,30 @@ class BatchInput:
     prefix_match: PrefixMatch | None
     sample: bool
     decode: bool
+    request_id: str = ""
+    placeholder_input: bool = False
+
+
+class AsyncBatchOutput(Protocol):
+    """Handle for an in-flight batch whose KV states are committed at launch."""
+
+    @property
+    def states(self) -> Sequence[object]: ...
+
+    def get_output(self) -> list[tuple[int | None, object, bool]]:
+        """Wait for the batch result to reach the host and return per-row outputs."""
+        ...
+
+
+class SyncBatchOutput:
+    """Immediate ``AsyncBatchOutput`` adapter for synchronous or mock backends."""
+
+    def __init__(self, outputs: list[tuple[int | None, object, bool]]) -> None:
+        self._outputs = outputs
+        self.states: list[object] = [state for _, state, _ in outputs]
+
+    def get_output(self) -> list[tuple[int | None, object, bool]]:
+        return self._outputs
 
 
 class ModelBackend(Protocol):

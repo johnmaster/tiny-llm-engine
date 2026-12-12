@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-import logging
 from collections import deque
-from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
 from itertools import count, islice
-from threading import Lock, RLock
+from threading import RLock
 from typing import Any
 
 from ..config import EngineConfig
 from ..core import Request, RequestStatus
 from ..kv_cache import ExactPrefixCache, KVBatchCapacityError
 from ..model_executor.interfaces import (
+    PLACEHOLDER_TOKEN_ID,
+    AsyncBatchOutput,
     BackendBatchOutOfMemory,
     BackendFatalError,
     BatchInput,
@@ -22,22 +21,15 @@ from ..model_executor.interfaces import (
     RequestBatchError,
     is_eos_token,
 )
+from .output import SchedulerOutput
 
 
 _PREFILL_SUCCESSES_BEFORE_GROWTH = 3
-logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class _PlannedRow:
-    computed_tokens: int
-    total_tokens: int
-    chunk_limit: int
-    token_budget: int
-    count: int
 
 
 class Scheduler:
+    is_async_scheduler: bool = False
+
     def __init__(self, backend: ModelBackend, config: EngineConfig | None = None) -> None:
         """Initialize the request queues, scheduling locks, and optional prefix cache."""
         self.backend = backend
@@ -48,17 +40,12 @@ class Scheduler:
         self._running: list[Request] = []
         self._preemption_count = 0
         self._replay_count = 0
+        self._sched_step_seq = 0
+        self._processed_step_seq = 0
         self._lock = RLock()
-        # Serialize the full scheduler step, including calls into the backend.
-        # _lock only protects scheduler state and is deliberately released
-        # around model execution.
-        self._step_lock = Lock()
-        self._planner = (
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="tinyllm-planner")
-            if self.config.async_scheduling
-            else None
-        )
-        self._next_running_plan: dict[str, _PlannedRow] = {}
+        # Serialize scheduler steps and backend calls. _lock only protects
+        # scheduler state and is deliberately released around model execution.
+        self._step_lock = RLock()
         self._closed = False
         self._backend_error: str | None = None
         manager = getattr(getattr(backend, "kv_cache", None), "manager", None)
@@ -74,6 +61,11 @@ class Scheduler:
             if self.config.enable_prefix_caching and manager is not None
             else None
         )
+
+    def has_requests(self) -> bool:
+        """Return whether there are any waiting or running requests."""
+        with self._lock:
+            return bool(self._waiting or self._running)
 
     def add_request(self, prompt: str, max_tokens: int = 32, *, priority: int = 0) -> Request:
         """Validate and tokenize a prompt, then enqueue it under the scheduling policy.
@@ -172,10 +164,6 @@ class Scheduler:
         # Engine shutdown joins its worker first; this also waits for any
         # externally-invoked scheduler.step() before releasing active KV pages.
         with self._step_lock:
-            if self._planner is not None:
-                self._planner.shutdown()
-                self._planner = None
-            self._next_running_plan.clear()
             with self._lock:
                 pending = list(self._waiting) + list(self._running)
                 self._waiting.clear()
@@ -183,16 +171,11 @@ class Scheduler:
                 for req in pending:
                     self._cancel_request(req, "engine shutdown")
 
-    def step(self) -> None:
-        """Run one scheduling iteration under the lock that serializes backend work."""
-        with self._step_lock:
-            self._step_once()
-
-    def _step_once(self) -> None:
-        """Plan a token batch, execute it, then reconcile the request queues."""
+    def schedule(self) -> SchedulerOutput:
+        """Plan one batch of tokens and optimistically advance scheduled progress."""
         with self._lock:
             if self._closed and not self._running:
-                return
+                return SchedulerOutput(sched_step_seq=self._sched_step_seq)
             self._prune_running()
 
             scheduled, remaining_tokens, reserved, preempted = self._schedule_running()
@@ -204,13 +187,365 @@ class Scheduler:
                 and len(self._running) < self.max_num_seqs
             ):
                 resuming = self._admit_waiting(scheduled, remaining_tokens, reserved)
-            requests = [req for req in self._running if req.request_id in scheduled]
 
-        deferred = self._run_batch(requests, scheduled)
+            requests = [req for req in self._running if req.request_id in scheduled]
+            if not requests:
+                return SchedulerOutput(sched_step_seq=self._sched_step_seq)
+
+            rows = [self._batch_input(req, scheduled[req.request_id]) for req in requests]
+            total_tokens = sum(scheduled[req.request_id] for req in requests)
+            self._sched_step_seq += 1
+            scheduler_output = SchedulerOutput(
+                sched_step_seq=self._sched_step_seq,
+                requests=requests,
+                scheduled_tokens=scheduled,
+                rows=rows,
+                resuming=resuming,
+                total_num_scheduled_tokens=total_tokens,
+            )
+            self._update_after_schedule(scheduler_output)
+            return scheduler_output
+
+    def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        """Advance request token progress right after scheduling (vLLM style)."""
+        for req, row in zip(scheduler_output.requests, scheduler_output.rows):
+            count = len(row.tokens)
+            req.num_computed_tokens += count
+            req.num_in_flight_tokens += count
+            req._last_sched_seq = scheduler_output.sched_step_seq
+
+    def _rollback_scheduled_row(self, req: Request, row: BatchInput) -> None:
+        """Undo ``_update_after_schedule`` for a row that did not launch."""
+        count = len(row.tokens)
+        req.num_computed_tokens = max(0, req.num_computed_tokens - count)
+        req.num_in_flight_tokens = max(0, req.num_in_flight_tokens - count)
+
+    def _rollback_scheduled_output(self, scheduler_output: SchedulerOutput) -> None:
+        for req, row in zip(scheduler_output.requests, scheduler_output.rows):
+            self._rollback_scheduled_row(req, row)
+
+    def _on_batch_launched(
+        self,
+        requests: Sequence[Request],
+        rows: Sequence[BatchInput],
+        states: Sequence[object],
+    ) -> None:
+        """Commit KV state ownership immediately after backend launch succeeds."""
+        for req, row, state in zip(requests, rows, states):
+            if req.status not in (RequestStatus.RUNNING, RequestStatus.CANCELLED):
+                continue
+            if req.status == RequestStatus.RUNNING:
+                if req.state is None and req.output_tokens:
+                    self._replay_count += 1
+                req.prefill_chunks += int(not row.decode)
+            req.state = state
+            req.prefix_match = None
+
+    def launch_batch_async(
+        self,
+        scheduler_output: SchedulerOutput,
+        *,
+        drain_in_flight: Callable[[], None] | None = None,
+    ) -> AsyncBatchOutput | None:
+        """Launch a scheduled batch asynchronously without waiting for D2H sync.
+
+        Returns an ``AsyncBatchOutput`` handle on the fast path. On retryable
+        errors (OOM, capacity error, invalid row), drains any earlier in-flight
+        batches first to preserve FIFO ordering, runs synchronous recovery, and
+        returns ``None``.
+        """
+        if scheduler_output.is_empty:
+            return None
+        with self._step_lock:
+            try:
+                async_output = self.backend.execute_batch_async(
+                    scheduler_output.rows, prefill_backend=self.config.prefill_backend
+                )
+            except BackendFatalError as exc:
+                with self._lock:
+                    self._rollback_scheduled_output(scheduler_output)
+                self._stop_backend(exc)
+                return None
+            except Exception as exc:
+                with self._lock:
+                    self._rollback_scheduled_output(scheduler_output)
+                if drain_in_flight is not None:
+                    drain_in_flight()
+                    with self._lock:
+                        if self._backend_error is not None:
+                            return None
+                self._recover_failed_batch(scheduler_output, exc)
+                return None
+
+            states = async_output.states
+            if not isinstance(states, Sequence) or len(states) != len(scheduler_output.requests):
+                with self._lock:
+                    self._rollback_scheduled_output(scheduler_output)
+                self._stop_backend(BackendFatalError("backend returned the wrong batch size"))
+                return None
+
+            with self._lock:
+                self._on_batch_launched(scheduler_output.requests, scheduler_output.rows, states)
+            return async_output
+
+    def finish_batch_async(
+        self,
+        scheduler_output: SchedulerOutput,
+        async_output: AsyncBatchOutput,
+    ) -> None:
+        """Wait for an in-flight batch's D2H transfer and reconcile scheduler state."""
+        with self._step_lock:
+            try:
+                outputs = async_output.get_output()
+            except BackendFatalError as exc:
+                self._drain_failed_in_flight(scheduler_output)
+                self._stop_backend(exc)
+                return
+            except Exception as exc:
+                with self._lock:
+                    self._drain_failed_in_flight(scheduler_output)
+                    self._fail_requests(scheduler_output.requests, exc)
+                    self._prune_running()
+                return
+
+            if not isinstance(outputs, Sequence) or len(outputs) != len(scheduler_output.requests):
+                self._drain_failed_in_flight(scheduler_output)
+                self._stop_backend(BackendFatalError("backend returned the wrong batch size"))
+                return
+
+            self.update_from_output(scheduler_output, outputs)
+
+    def _drain_failed_in_flight(self, scheduler_output: SchedulerOutput) -> None:
+        """Clear in-flight accounting for a batch whose async output raised."""
+        with self._lock:
+            for req, row in zip(scheduler_output.requests, scheduler_output.rows):
+                count = len(row.tokens)
+                req.num_in_flight_tokens = max(0, req.num_in_flight_tokens - count)
+                if req.num_stale_output_tokens > 0:
+                    req.num_stale_output_tokens = max(0, req.num_stale_output_tokens - count)
+                elif row.sample and req.num_output_placeholders > 0:
+                    req.num_output_placeholders = max(0, req.num_output_placeholders - 1)
+
+    def update_from_output(
+        self,
+        scheduler_output: SchedulerOutput,
+        outputs: Sequence[tuple[int | None, object, bool]],
+    ) -> None:
+        """Apply model outputs to scheduled requests and prune finished work."""
+        with self._lock:
+            if not scheduler_output.is_empty:
+                self._processed_step_seq = scheduler_output.sched_step_seq
+
+            stopped_preempted: list[Request] = []
+            for req, row, output in zip(
+                scheduler_output.requests, scheduler_output.rows, outputs
+            ):
+                count = len(row.tokens)
+                req.num_in_flight_tokens = max(0, req.num_in_flight_tokens - count)
+                output_is_stale = False
+                if req.num_stale_output_tokens > 0:
+                    output_is_stale = True
+                    req.num_stale_output_tokens -= count
+                    assert req.num_stale_output_tokens >= 0
+
+                if req.status in (RequestStatus.FINISHED, RequestStatus.FAILED):
+                    continue
+                if req.status == RequestStatus.CANCELLED:
+                    if req.num_in_flight_tokens == 0 and not req.ready.is_set():
+                        self._cancel_request(req, req.error)
+                    continue
+
+                status_before = req.status
+                try:
+                    stopped = self._apply_output(
+                        req, row, output, is_stale=output_is_stale
+                    )
+                except Exception as exc:
+                    if status_before == RequestStatus.PREEMPTED:
+                        try:
+                            self._waiting.remove(req)
+                        except ValueError:
+                            pass
+                        req.status = RequestStatus.FAILED
+                        req.error = str(exc)
+                        req.ready.set()
+                    else:
+                        self._fail_requests([req], exc)
+                    continue
+
+                if stopped:
+                    if status_before == RequestStatus.PREEMPTED:
+                        stopped_preempted.append(req)
+                    self._finish(req)
+
+            for req in stopped_preempted:
+                try:
+                    self._waiting.remove(req)
+                except ValueError:
+                    pass
+            self._prune_running()
+
+    def step(self) -> bool:
+        """Run one synchronous scheduling iteration under the execution lock."""
+        with self._step_lock:
+            return self._step_once()
+
+    def _step_once(self) -> bool:
+        """Plan a token batch, execute it synchronously, then reconcile queues."""
+        scheduler_output = self.schedule()
+        if scheduler_output.is_empty:
+            return False
+        self._execute_sync_output(scheduler_output)
+        return True
+
+    def _execute_sync_output(self, scheduler_output: SchedulerOutput) -> None:
+        """Execute a scheduled batch synchronously with split/retry recovery."""
+        try:
+            outputs = self.backend.execute_batch(
+                scheduler_output.rows, prefill_backend=self.config.prefill_backend
+            )
+        except BackendFatalError as exc:
+            with self._lock:
+                self._rollback_scheduled_output(scheduler_output)
+            self._stop_backend(exc)
+            return
+        except Exception as exc:
+            with self._lock:
+                self._rollback_scheduled_output(scheduler_output)
+            self._recover_failed_batch(scheduler_output, exc)
+            return
+
+        if not isinstance(outputs, Sequence) or len(outputs) != len(scheduler_output.requests):
+            with self._lock:
+                self._rollback_scheduled_output(scheduler_output)
+            self._stop_backend(BackendFatalError("backend returned the wrong batch size"))
+            return
 
         with self._lock:
-            self._requeue_deferred(deferred, resuming)
+            states = [state for _, state, _ in outputs]
+            self._on_batch_launched(scheduler_output.requests, scheduler_output.rows, states)
+        self.update_from_output(scheduler_output, outputs)
+
+    def _recover_failed_batch(
+        self,
+        scheduler_output: SchedulerOutput,
+        initial_error: Exception,
+    ) -> None:
+        """Handle retryable errors from a rolled-back batch synchronously."""
+        deferred: list[Request] = []
+        scheduled = dict(scheduler_output.scheduled_tokens)
+        batch = list(scheduler_output.requests)
+        pending: list[list[Request]] = []
+
+        if isinstance(initial_error, RequestBatchError):
+            if not 0 <= initial_error.row < len(batch):
+                self._stop_backend(BackendFatalError("backend reported an invalid batch row"))
+                return
+            self._fail_requests([batch[initial_error.row]], initial_error)
+            remaining = [
+                req
+                for i, req in enumerate(batch)
+                if i != initial_error.row and req.status == RequestStatus.RUNNING
+            ]
+            if remaining:
+                pending.append(remaining)
+        elif isinstance(initial_error, (KVBatchCapacityError, BackendBatchOutOfMemory)):
+            active = [req for req in batch if req.status == RequestStatus.RUNNING]
+            if len(active) > 1:
+                mid = len(active) // 2
+                pending.extend((active[mid:], active[:mid]))
+            elif active:
+                self._handle_single_retry_error(
+                    active[0], scheduled, initial_error, deferred, pending
+                )
+        else:
+            self._fail_requests(
+                [req for req in batch if req.status == RequestStatus.RUNNING], initial_error
+            )
+
+        while pending:
+            sub_batch = [req for req in pending.pop() if req.status == RequestStatus.RUNNING]
+            if not sub_batch:
+                continue
+            with self._lock:
+                sub_rows = [
+                    self._batch_input(req, scheduled[req.request_id]) for req in sub_batch
+                ]
+                sub_output = SchedulerOutput(
+                    sched_step_seq=self._sched_step_seq,
+                    requests=sub_batch,
+                    scheduled_tokens={req.request_id: scheduled[req.request_id] for req in sub_batch},
+                    rows=sub_rows,
+                    resuming=scheduler_output.resuming,
+                    total_num_scheduled_tokens=sum(len(row.tokens) for row in sub_rows),
+                )
+                self._update_after_schedule(sub_output)
+            try:
+                outputs = self.backend.execute_batch(
+                    sub_rows, prefill_backend=self.config.prefill_backend
+                )
+            except RequestBatchError as exc:
+                with self._lock:
+                    self._rollback_scheduled_output(sub_output)
+                if not 0 <= exc.row < len(sub_batch):
+                    self._stop_backend(BackendFatalError("backend reported an invalid batch row"))
+                    break
+                self._fail_requests([sub_batch[exc.row]], exc)
+                pending.append(sub_batch[: exc.row] + sub_batch[exc.row + 1 :])
+                continue
+            except (KVBatchCapacityError, BackendBatchOutOfMemory) as exc:
+                with self._lock:
+                    self._rollback_scheduled_output(sub_output)
+                if len(sub_batch) > 1:
+                    mid = len(sub_batch) // 2
+                    pending.extend((sub_batch[mid:], sub_batch[:mid]))
+                    continue
+                self._handle_single_retry_error(sub_batch[0], scheduled, exc, deferred, pending)
+                continue
+            except BackendFatalError as exc:
+                with self._lock:
+                    self._rollback_scheduled_output(sub_output)
+                self._stop_backend(exc)
+                break
+            except Exception as exc:
+                with self._lock:
+                    self._rollback_scheduled_output(sub_output)
+                self._fail_requests(sub_batch, exc)
+                continue
+
+            if not isinstance(outputs, Sequence) or len(outputs) != len(sub_batch):
+                with self._lock:
+                    self._rollback_scheduled_output(sub_output)
+                self._stop_backend(BackendFatalError("backend returned the wrong batch size"))
+                break
+            with self._lock:
+                states = [state for _, state, _ in outputs]
+                self._on_batch_launched(sub_batch, sub_rows, states)
+            self.update_from_output(sub_output, outputs)
+
+        with self._lock:
+            self._requeue_deferred(deferred, scheduler_output.resuming)
             self._prune_running()
+
+    def _handle_single_retry_error(
+        self,
+        req: Request,
+        scheduled: dict[str, int],
+        exc: Exception,
+        deferred: list[Request],
+        pending: list[list[Request]],
+    ) -> None:
+        count = scheduled[req.request_id]
+        if isinstance(exc, KVBatchCapacityError):
+            self._handle_capacity_error(req, count, exc, deferred)
+        elif count > 1:
+            limit = count // 2
+            req._prefill_chunk_limit = limit
+            req._prefill_full_chunk_streak = 0
+            scheduled[req.request_id] = limit
+            pending.append([req])
+        else:
+            self._fail_requests([req], exc)
 
     def _requeue_deferred(self, deferred: list[Request], resuming: set[str]) -> None:
         """Return requests that could not start this batch to their waiting positions."""
@@ -233,15 +568,17 @@ class Scheduler:
     def _prune_running(self) -> None:
         """Finish pending cancellation and remove requests that left RUNNING."""
         for req in self._running:
-            if req.status == RequestStatus.CANCELLED and not req.ready.is_set():
+            if (
+                req.status == RequestStatus.CANCELLED
+                and req.num_in_flight_tokens == 0
+                and not req.ready.is_set()
+            ):
                 self._cancel_request(req, req.error)
         self._running = [req for req in self._running if req.status == RequestStatus.RUNNING]
 
     def _schedule_running(self) -> tuple[dict[str, int], int, int, bool]:
         """Plan ready decodes before other running work and budget the KV pages."""
         manager = self._kv_manager
-        next_plan = self._next_running_plan
-        self._next_running_plan = {}
         scheduled: dict[str, int] = {}
         token_budget = self.config.max_num_batched_tokens
         reserved = 0
@@ -252,7 +589,7 @@ class Scheduler:
                 key=lambda req: not self._ready_to_decode(
                     req,
                     req.num_computed_tokens,
-                    req.num_tokens,
+                    req.num_tokens_with_placeholders,
                 ),
             )
         )
@@ -261,18 +598,16 @@ class Scheduler:
             if req.status != RequestStatus.RUNNING:
                 pending.popleft()
                 continue
-            row = next_plan.get(req.request_id)
+            # Async scheduling: avoid scheduling an extra step once in-flight
+            # placeholders already reach max_tokens.
             if (
-                row is not None
-                and row.computed_tokens == req.num_computed_tokens
-                and row.total_tokens == req.num_tokens
-                and row.chunk_limit == self._chunk_limit(req)
-                and row.token_budget == token_budget
+                req.num_output_placeholders > 0
+                and len(req.output_tokens) + req.num_output_placeholders >= req.max_tokens
             ):
-                count = row.count
-            else:
-                count = self._num_tokens_to_schedule(req, req.num_computed_tokens, token_budget)
-            if not count:
+                pending.popleft()
+                continue
+            count = self._num_tokens_to_schedule(req, req.num_computed_tokens, token_budget)
+            if count <= 0:
                 pending.popleft()
                 continue
             try:
@@ -315,35 +650,6 @@ class Scheduler:
             self._enqueue_waiting(victim)
         return victim
 
-    def _plan_next_running(self, scheduled: dict[str, int]) -> dict[str, _PlannedRow]:
-        """Project next-round token quotas while the current batch is executing."""
-        plan: dict[str, _PlannedRow] = {}
-        budget = self.config.max_num_batched_tokens
-        with self._lock:
-            ranges: list[tuple[Request, int, int]] = []
-            for req in self._running:
-                if req.status != RequestStatus.RUNNING:
-                    continue
-                total = req.num_tokens
-                current_count = scheduled.get(req.request_id, 0)
-                computed = req.num_computed_tokens + current_count
-                if current_count and computed == total:
-                    if len(req.output_tokens) + 1 >= req.max_tokens:
-                        continue
-                    # The sampled ID arrives after execution. Its slot is known now.
-                    total += 1
-                ranges.append((req, computed, total))
-
-            ranges.sort(key=lambda row: not self._ready_to_decode(*row))
-            for req, computed, total in ranges:
-                if not budget:
-                    break
-                limit = self._chunk_limit(req)
-                count = min(total - computed, limit, budget)
-                plan[req.request_id] = _PlannedRow(computed, total, limit, budget, count)
-                budget -= count
-        return plan
-
     @staticmethod
     def _ready_to_decode(req: Request, computed: int, total: int) -> bool:
         """Identify a request that has finished its prompt and can advance one token."""
@@ -362,6 +668,7 @@ class Scheduler:
         """Release KV and reset admission and prefill progress for a waiting request.
 
         Keep emitted tokens so a preempted decode can rebuild its context.
+        Mark any in-flight tokens as stale and zero output placeholders.
         Return false if cleanup fails and the request is marked failed.
         """
         try:
@@ -371,89 +678,13 @@ class Scheduler:
             return False
         req.num_computed_tokens = 0
         req.prefix_cached_tokens = 0
+        req._cached_prefix_blocks = 0
         req._prefill_chunk_limit = None
         req._prefill_full_chunk_streak = 0
+        req.num_stale_output_tokens = req.num_in_flight_tokens
+        req.num_output_placeholders = 0
         req.status = status
         return True
-
-    def _run_batch(
-        self,
-        requests: list[Request],
-        scheduled: dict[str, int],
-    ) -> list[Request]:
-        """Execute the plan, retry smaller batches, and return deferred requests."""
-        deferred: list[Request] = []
-        pending = [requests]
-        planner = self._planner
-        while pending:
-            batch = [req for req in pending.pop() if req.status == RequestStatus.RUNNING]
-            if not batch:
-                continue
-            inputs = [self._batch_input(req, scheduled[req.request_id]) for req in batch]
-            try:
-                future = None
-                plan = None
-                if planner is not None:
-                    future = planner.submit(self._plan_next_running, scheduled)
-                    planner = None
-                try:
-                    outputs = self.backend.execute_batch(
-                        inputs, prefill_backend=self.config.prefill_backend
-                    )
-                finally:
-                    # Wait before applying results or revising the schedule the planner reads.
-                    if future is not None:
-                        try:
-                            plan = future.result()
-                        except Exception:
-                            logger.exception("Could not plan next-round tokens")
-                            plan = {}
-                if plan is not None:
-                    self._next_running_plan = plan
-            except RequestBatchError as exc:
-                if not 0 <= exc.row < len(batch):
-                    self._stop_backend(BackendFatalError("backend reported an invalid batch row"))
-                    break
-                self._fail_requests([batch[exc.row]], exc)
-                pending.append(batch[: exc.row] + batch[exc.row + 1 :])
-                continue
-            except (KVBatchCapacityError, BackendBatchOutOfMemory) as exc:
-                # Both errors guarantee that this attempt left input KV state reusable.
-                if len(batch) > 1:
-                    mid = len(batch) // 2
-                    pending.extend((batch[mid:], batch[:mid]))
-                    continue
-
-                req = batch[0]
-                count = len(inputs[0].tokens)
-                if isinstance(exc, KVBatchCapacityError):
-                    self._handle_capacity_error(req, count, exc, deferred)
-                elif count > 1:
-                    limit = count // 2
-                    req._prefill_chunk_limit = limit
-                    req._prefill_full_chunk_streak = 0
-                    scheduled[req.request_id] = limit
-                    pending.append(batch)
-                else:
-                    self._fail_requests(batch, exc)
-                continue
-            except BackendFatalError as exc:
-                self._stop_backend(exc)
-                break
-            except Exception as exc:
-                self._fail_requests(batch, exc)
-                continue
-
-            if not isinstance(outputs, Sequence) or len(outputs) != len(batch):
-                self._stop_backend(BackendFatalError("backend returned the wrong batch size"))
-                break
-            for req, row, output in zip(batch, inputs, outputs):
-                with self._lock:
-                    try:
-                        self._apply_output(req, row, output)
-                    except Exception as exc:
-                        self._fail_requests([req], exc)
-        return deferred
 
     def _handle_capacity_error(
         self,
@@ -479,54 +710,88 @@ class Scheduler:
     def _batch_input(req: Request, count: int) -> BatchInput:
         start = req.num_computed_tokens
         end = start + count
-        sample = end == req.num_tokens
-        decode = sample and count == 1 and bool(req.output_tokens) and req.state is not None
-        return BatchInput(req.token_slice(start, end), req.state, req.prefix_match, sample, decode)
+        total = req.num_tokens_with_placeholders
+        sample = end == total
+        placeholder_input = (
+            req.num_output_placeholders > 0
+            and count == 1
+            and start >= req.num_tokens
+            and end == total
+        )
+        if placeholder_input:
+            tokens: Sequence[int] = (PLACEHOLDER_TOKEN_ID,)
+            decode = True
+        else:
+            tokens = req.token_slice(start, end)
+            decode = sample and count == 1 and bool(req.output_tokens) and req.state is not None
+        return BatchInput(
+            tokens,
+            req.state,
+            req.prefix_match,
+            sample,
+            decode,
+            request_id=req.request_id,
+            placeholder_input=placeholder_input,
+        )
 
     def _apply_output(
         self,
         req: Request,
         row: BatchInput,
         output: tuple[int | None, object, bool],
-    ) -> None:
-        """Commit the computed range and append any sampled token."""
-        token, state, backend_done = output
-        previous = req.num_computed_tokens
-        count = len(row.tokens)
-        if req.state is None and req.output_tokens:
-            self._replay_count += 1
-        req.state = state
-        req.num_computed_tokens += count
-        req.prefill_chunks += int(not row.decode)
-        req.prefix_match = None
-        if req.status == RequestStatus.CANCELLED:
-            self._release_request_state(req)
-            req.ready.set()
-            return
+        *,
+        is_stale: bool = False,
+    ) -> bool:
+        """Validate and commit sampled output for one scheduled row."""
+        token, _, backend_done = output
         if (token is not None) != row.sample:
             raise ValueError("backend sampling result does not match the scheduled token range")
+        return self._update_request_with_output(
+            req, row, token, backend_done, is_stale=is_stale
+        )
 
-        self._cache_computed_blocks(req, previous)
+    def _apply_sampled_token(
+        self,
+        req: Request,
+        row: BatchInput,
+        token: int | None,
+        backend_done: bool,
+    ) -> bool:
         if token is not None:
             req.output_tokens.append(token)
-            if backend_done or self._done(req):
-                self._finish(req)
-        else:
-            self._recover_prefill_chunk_limit(req, count)
+            return backend_done or self._done(req)
+        if req.status == RequestStatus.RUNNING:
+            self._recover_prefill_chunk_limit(req, len(row.tokens))
+        return False
 
-    def _cache_computed_blocks(self, req: Request, previous: int) -> None:
+    def _update_request_with_output(
+        self,
+        req: Request,
+        row: BatchInput,
+        token: int | None,
+        backend_done: bool,
+        *,
+        is_stale: bool = False,
+    ) -> bool:
+        """Update request tokens, prefix cache, and stop status for one output."""
+        if req.status == RequestStatus.RUNNING and req.state is not None:
+            self._cache_computed_blocks(req, req.num_computed_tokens)
+        return self._apply_sampled_token(req, row, token, backend_done)
+
+    def _cache_computed_blocks(self, req: Request, confirmed_tokens: int) -> None:
         cache = self.prefix_cache
-        if cache is None:
+        if cache is None or req.state is None:
             return
-        full_blocks = min(req.num_computed_tokens // cache.block_size, cache.max_cached_blocks)
-        if full_blocks <= previous // cache.block_size:
+        full_blocks = min(confirmed_tokens // cache.block_size, cache.max_cached_blocks)
+        if full_blocks <= req._cached_prefix_blocks:
             return
         if full_blocks > len(req._prefix_hashes):
             tokens = req.token_slice(0, full_blocks * cache.block_size)
             req._prefix_hashes = tuple(
                 cache.block_hashes(tokens, previous_hashes=req._prefix_hashes)
             )
-        cache.insert_hashes(req._prefix_hashes, req.state.block_table)
+        cache.insert_hashes(islice(req._prefix_hashes, full_blocks), req.state.block_table)
+        req._cached_prefix_blocks = full_blocks
 
     def _recover_prefill_chunk_limit(self, req: Request, chunk_size: int) -> None:
         """Raise an OOM-reduced chunk limit after consecutive full-size successes."""
@@ -659,10 +924,15 @@ class Scheduler:
         req.prefix_match = match
         req.prefix_cached_tokens = match.matched_tokens
         req.num_computed_tokens = match.matched_tokens
+        req._cached_prefix_blocks = match.matched_tokens // manager.block_size
         return count, blocks
 
     def _num_tokens_to_schedule(self, req: Request, computed_tokens: int, token_budget: int) -> int:
-        return min(req.num_tokens - computed_tokens, self._chunk_limit(req), token_budget)
+        return min(
+            req.num_tokens_with_placeholders - computed_tokens,
+            self._chunk_limit(req),
+            token_budget,
+        )
 
     def _chunk_limit(self, req: Request) -> int:
         return req._prefill_chunk_limit or self.config.prefill_chunk_size
@@ -677,6 +947,7 @@ class Scheduler:
     def _finish(self, req: Request) -> None:
         """Mark success, release request-owned KV, and signal completion."""
         req.status = RequestStatus.FINISHED
+        req.num_output_placeholders = 0
         try:
             self._release_request_state(req)
         except Exception as exc:
@@ -690,6 +961,10 @@ class Scheduler:
         A prefix table shared with the current state is released through that
         state. If backend cleanup fails, try the saved manager and report errors.
         """
+        clear_prev = getattr(self.backend, "clear_prev_sampled", None)
+        if clear_prev is not None:
+            clear_prev((req.request_id,))
+
         state_table = getattr(req.state, "block_table", None)
         match_table = getattr(req.prefix_match, "block_table", None)
         req.prefix_match = None
@@ -730,6 +1005,7 @@ class Scheduler:
             req.status = RequestStatus.CANCELLED
         if reason and req.status == RequestStatus.CANCELLED:
             req.error = req.error or reason
+        req.num_output_placeholders = 0
         try:
             self._release_request_state(req)
         except Exception as exc:
@@ -748,6 +1024,7 @@ class Scheduler:
             for req in requests:
                 if req.status not in (RequestStatus.RUNNING, RequestStatus.CANCELLED):
                     continue
+                req.num_output_placeholders = 0
                 try:
                     self._release_request_state(req)
                 except Exception as cleanup_exc:
@@ -795,6 +1072,7 @@ class Scheduler:
                 "max_num_batched_tokens": self.config.max_num_batched_tokens,
                 "prefill_chunk_size": self.config.prefill_chunk_size,
                 "prefill_backend": self.config.prefill_backend,
+                "async_scheduling": self.is_async_scheduler,
             }
             if self.prefix_cache is not None:
                 stats["prefix_cache"] = self.prefix_cache.snapshot()

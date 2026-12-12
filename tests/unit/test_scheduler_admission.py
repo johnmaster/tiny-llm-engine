@@ -50,39 +50,47 @@ class _BlockBackend(MockBackend):
 
 
 class SchedulerAdmissionTest(TestCase):
-    def test_async_scheduler_plans_during_execution_and_reuses_the_quota(self):
+    def test_async_scheduler_overlaps_prefill_and_decode_via_placeholders(self):
         backend = _BlockBackend(num_blocks=4)
-        scheduler = Scheduler(backend, EngineConfig(prefill_chunk_size=2))
+        from tinyllm.scheduler import AsyncScheduler
+
+        scheduler = AsyncScheduler(backend, EngineConfig(prefill_chunk_size=2))
         self.addCleanup(scheduler.finish_shutdown)
         req = scheduler.add_request("abc", max_tokens=2)
-        executing = Event()
-        planned = Event()
-        execute_batch = backend.execute_batch
-        plan_next = scheduler._plan_next_running
 
-        def execute(rows, **kwargs):
-            executing.set()
-            self.assertTrue(planned.wait(2))
-            return execute_batch(rows, **kwargs)
+        out1 = scheduler.schedule()
+        self.assertEqual([list(row.tokens) for row in out1.rows], [list(b"ab")])
+        self.assertEqual((req.num_computed_tokens, req.num_output_placeholders), (2, 0))
+        async1 = scheduler.launch_batch_async(out1)
+        self.assertIsNotNone(async1)
 
-        def plan(scheduled):
-            self.assertTrue(executing.wait(2))
-            result = plan_next(scheduled)
-            planned.set()
-            return result
+        # Schedule and launch chunk 2 while chunk 1 is still in flight.
+        out2 = scheduler.schedule()
+        self.assertEqual([list(row.tokens) for row in out2.rows], [list(b"c")])
+        self.assertEqual((req.num_computed_tokens, req.num_output_placeholders), (3, 1))
+        async2 = scheduler.launch_batch_async(out2)
+        self.assertIsNotNone(async2)
 
-        with patch.object(backend, "execute_batch", side_effect=execute), patch.object(
-            scheduler, "_plan_next_running", side_effect=plan,
-        ):
-            scheduler.step()
-        self.assertEqual(req.num_computed_tokens, 2)
+        scheduler.finish_batch_async(out1, async1)
+        self.assertEqual(req.output_tokens, [])
 
-        with patch.object(scheduler, "_num_tokens_to_schedule", wraps=scheduler._num_tokens_to_schedule) as quota:
-            scheduler.step()
-            quota.assert_not_called()
-        self.assertEqual(req.output_tokens, [1])
-        scheduler.step()
-        self.assertEqual((req.status, req.output_tokens), ("finished", [1, 1]))
+        # Schedule and launch decode with placeholder token while chunk 2 is still in flight.
+        out3 = scheduler.schedule()
+        self.assertEqual(len(out3.rows), 1)
+        self.assertTrue(out3.rows[0].placeholder_input)
+        self.assertEqual(list(out3.rows[0].tokens), [-1])
+        self.assertEqual((req.num_computed_tokens, req.num_output_placeholders), (4, 2))
+        async3 = scheduler.launch_batch_async(out3)
+        self.assertIsNotNone(async3)
+
+        # max_tokens == 2 is already covered by placeholders, so no extra step is scheduled.
+        self.assertTrue(scheduler.schedule().is_empty)
+
+        scheduler.finish_batch_async(out2, async2)
+        self.assertEqual((req.status, req.output_tokens, req.num_output_placeholders), ("running", [1], 1))
+        scheduler.finish_batch_async(out3, async3)
+        self.assertEqual((req.status, req.output_tokens, req.num_output_placeholders), ("finished", [1, 1], 0))
+        self.assertEqual(backend.kv_cache.manager.free_blocks, 4)
 
     def test_async_scheduler_replans_when_eos_releases_token_budget(self):
         backend = _BlockBackend(num_blocks=4)
@@ -166,11 +174,7 @@ class SchedulerAdmissionTest(TestCase):
                 self.assertTrue(rows[-1].decode)
                 self.assertEqual(decode.output_tokens, [1, 1])
 
-                with patch.object(scheduler, "_num_tokens_to_schedule",
-                                  wraps=scheduler._num_tokens_to_schedule) as quota:
-                    scheduler.step()
-                    if async_scheduling:
-                        quota.assert_not_called()
+                scheduler.step()
                 self.assertEqual((first.num_computed_tokens, second.num_computed_tokens), (6, 4))
                 self.assertEqual((decode.status, decode.output_tokens), ("finished", [1, 1, 1]))
 
