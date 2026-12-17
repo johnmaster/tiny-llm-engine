@@ -74,7 +74,7 @@ class AsyncBatchOutput(Protocol):
 
 
 class SyncBatchOutput:
-    """Immediate ``AsyncBatchOutput`` adapter for synchronous or mock backends."""
+    """Immediate ``AsyncBatchOutput`` adapter for synchronous backends."""
 
     def __init__(self, outputs: list[tuple[int | None, object, bool]]) -> None:
         self._outputs = outputs

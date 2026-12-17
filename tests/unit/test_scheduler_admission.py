@@ -8,14 +8,14 @@ from unittest.mock import patch
 from tinyllm.config import EngineConfig
 from tinyllm.kv_cache import KVBatchCapacityError, PagedKVCacheManager, PrefixMatch
 from tinyllm.kv_cache.prefix_cache import _extend_digest
-from tinyllm.model_executor import MockBackend
+from tests.unit.fake_backend import FakeBackend
 from tinyllm.model_executor.interfaces import (
     BackendBatchOutOfMemory, BackendFatalError, RequestBatchError,
 )
 from tinyllm.scheduler import Scheduler
 
 
-class _BlockBackend(MockBackend):
+class _BlockBackend(FakeBackend):
     def __init__(self, num_blocks):
         self.kv_cache = SimpleNamespace(manager=PagedKVCacheManager(num_blocks, block_size=4))
 
@@ -113,7 +113,7 @@ class SchedulerAdmissionTest(TestCase):
         cases = ((ord("O"), b"O"), ([ord("O"), 0], b"O"), ([0, ord(",")], b"O,"))
         for eos, expected in cases:
             with self.subTest(eos=eos):
-                backend = MockBackend()
+                backend = FakeBackend()
                 backend.eos_token_id = eos
                 scheduler = Scheduler(backend)
                 req = scheduler.add_request("a", max_tokens=5)

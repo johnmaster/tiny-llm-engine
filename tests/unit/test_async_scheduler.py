@@ -11,7 +11,7 @@ from tinyllm.config import EngineConfig
 from tinyllm.core import RequestStatus
 from tinyllm.engine import LLMEngine
 from tinyllm.kv_cache import KVBatchCapacityError, PagedKVCacheManager
-from tinyllm.model_executor import MockBackend
+from tests.unit.fake_backend import FakeBackend
 from tinyllm.model_executor.interfaces import (
     PLACEHOLDER_TOKEN_ID,
     BackendBatchOutOfMemory,
@@ -44,7 +44,7 @@ class _DeferredOutput:
         return self._outputs
 
 
-class _AsyncBlockBackend(MockBackend):
+class _AsyncBlockBackend(FakeBackend):
     """Deterministic KV-backed async backend that records launch vs D2H sync order."""
 
     def __init__(

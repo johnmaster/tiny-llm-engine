@@ -1,17 +1,20 @@
-"""Deterministic backend for exercising the engine without a model or GPU."""
+"""Deterministic in-memory backend stub for CPU unit tests."""
 
 from __future__ import annotations
+
 from collections.abc import Sequence
 from dataclasses import replace
 
-from ..kv_cache import PrefixMatch
-from .interfaces import AsyncBatchOutput, BatchInput, SyncBatchOutput
+from tinyllm.kv_cache import PrefixMatch
+from tinyllm.model_executor.interfaces import AsyncBatchOutput, BatchInput, SyncBatchOutput
 
 
-_DECODE_RESPONSE = "K, this is the tiny-llm mock backend."
+_DECODE_RESPONSE = "K, this is the tiny-llm test backend."
 
 
-class MockBackend:
+class FakeBackend:
+    """Minimal deterministic ``ModelBackend`` implementation for scheduler unit tests."""
+
     eos_token_id: int | Sequence[int] | None = None
     supports_async_scheduling: bool = True
 

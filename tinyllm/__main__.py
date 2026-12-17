@@ -6,7 +6,7 @@ import argparse
 
 from .config import PREFILL_BACKENDS, SCHEDULING_POLICIES, EngineConfig
 from .engine import Engine
-from .model_executor import MockBackend, ModelBackend
+from .model_executor import ModelBackend
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -84,7 +84,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-prefix-cache-blocks", type=int, default=EngineConfig.max_prefix_cache_blocks
     )
     parser.add_argument(
-        "--model", help="Hugging Face model name or local model path; enables CUDA inference"
+        "--model",
+        required=True,
+        help="Hugging Face model name or local model path for inference",
     )
     parser.add_argument("--device", default="cuda", help="device for --model (default: cuda)")
     parser.add_argument(
@@ -134,10 +136,6 @@ def _engine_config(args: argparse.Namespace) -> EngineConfig:
 
 
 def _create_backend(args: argparse.Namespace, config: EngineConfig) -> ModelBackend:
-    if not args.model:
-        print("Using MockBackend; pass --model <path> on the GPU server for real inference.")
-        return MockBackend()
-
     from .model_executor.torch_backend import TorchCausalLMBackend
 
     backend = TorchCausalLMBackend(

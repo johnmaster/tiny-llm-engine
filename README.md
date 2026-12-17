@@ -4,10 +4,10 @@ A lightweight LLM inference engine with continuous batching, paged KV storage, a
 
 ## Quick start
 
-Run the mock backend without a model, or list all CLI options.
+Run inference against a local checkpoint or Hugging Face model ID, or list all CLI options.
 
 ```bash
-python -m tinyllm --prompt "Hello" --max-tokens 32
+python -m tinyllm --model /path/to/model --prompt "Hello" --max-tokens 32
 python -m tinyllm --help
 ```
 

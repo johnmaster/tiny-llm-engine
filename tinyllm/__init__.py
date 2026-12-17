@@ -2,7 +2,7 @@
 
 from .core import Request, RequestStatus
 from .engine import Engine, LLMEngine
-from .model_executor import MockBackend, ModelBackend
+from .model_executor import ModelBackend
 from .scheduler import Scheduler
 
 __all__ = [
@@ -12,5 +12,4 @@ __all__ = [
     "RequestStatus",
     "Scheduler",
     "ModelBackend",
-    "MockBackend",
 ]

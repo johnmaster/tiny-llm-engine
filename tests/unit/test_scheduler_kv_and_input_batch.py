@@ -12,7 +12,7 @@ from tinyllm.config import EngineConfig
 from tinyllm.core import RequestStatus
 from tinyllm.engine import LLMEngine
 from tinyllm.kv_cache import PagedKVCacheManager
-from tinyllm.model_executor import MockBackend
+from tests.unit.fake_backend import FakeBackend
 from tinyllm.model_executor.interfaces import (
     BackendBatchOutOfMemory,
     BatchInput,
@@ -25,7 +25,7 @@ from tinyllm.model_executor.torch_backend.backend import TorchCausalLMBackend
 from tinyllm.model_executor.torch_backend.input_batch import GPUInputBatch
 
 
-class _SchedulerManagedKVBackend(MockBackend):
+class _SchedulerManagedKVBackend(FakeBackend):
     """Backend where Scheduler owns all KV block allocations (like TorchCausalLMBackend)."""
 
     supports_async_scheduling: bool = True

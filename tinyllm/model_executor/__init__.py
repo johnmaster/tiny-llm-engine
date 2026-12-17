@@ -1,6 +1,5 @@
-"""Model execution contracts and the deterministic mock backend."""
+"""Model execution contracts."""
 
 from .interfaces import BatchInput, ModelBackend
-from .mock import MockBackend
 
-__all__ = ["BatchInput", "ModelBackend", "MockBackend"]
+__all__ = ["BatchInput", "ModelBackend"]
