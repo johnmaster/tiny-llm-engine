@@ -16,9 +16,8 @@ from tinyllm.model_executor.interfaces import (
     PLACEHOLDER_TOKEN_ID,
     BackendBatchOutOfMemory,
     BackendFatalError,
-    ScheduledRequestInput,
     RequestBatchError,
-    ScheduledKVState,
+    ScheduledRequestInput,
     is_eos_token,
 )
 from tinyllm.scheduler import AsyncScheduler, Scheduler
@@ -29,15 +28,14 @@ class _DeferredOutput:
 
     def __init__(
         self,
-        outputs: list[tuple[int | None, ScheduledKVState | None, bool]],
+        outputs: list[tuple[int | None, bool]],
         on_resolve=None,
     ) -> None:
         self._outputs = outputs
-        self.states: list[ScheduledKVState | None] = [state for _, state, _ in outputs]
         self.resolved = False
         self._on_resolve = on_resolve
 
-    def get_output(self) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
+    def get_output(self) -> list[tuple[int | None, bool]]:
         if not self.resolved:
             self.resolved = True
             if self._on_resolve is not None:
@@ -76,13 +74,12 @@ class _AsyncBlockBackend(FakeBackend):
         for row in rows:
             table = row.block_table
             assert table is not None
-            state = row.state if row.state is not None else ScheduledKVState(table)
             if row.sample:
                 token = self._sample_next_token(row.tokens, table)
                 done = is_eos_token(token, self.eos_token_id)
             else:
                 token, done = None, False
-            results.append((token, state, done))
+            results.append((token, done))
         return results
 
     def execute_batch_async(self, rows, *, prefill_backend="packed", finished_req_ids=()):
@@ -106,7 +103,7 @@ class _AsyncBlockBackend(FakeBackend):
         outputs = self.execute_batch(
             resolved, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
         )
-        for row, (token, _, _) in zip(rows, outputs):
+        for row, (token, _) in zip(rows, outputs):
             if row.request_id and token is not None:
                 prev_tokens[row.request_id] = token
         return _DeferredOutput(outputs, on_resolve=lambda: self.events.append(("sync", seq)))
@@ -124,7 +121,7 @@ class _SyncOnlyBackend:
         return bytes(tokens).decode("utf-8", errors="replace")
 
     def execute_batch(self, rows, *, prefill_backend="packed", finished_req_ids=()):
-        return [(ord("X") if row.sample else None, None, False) for row in rows]
+        return [(ord("X") if row.sample else None, False) for row in rows]
 
 
 class AsyncSchedulerTest(TestCase):

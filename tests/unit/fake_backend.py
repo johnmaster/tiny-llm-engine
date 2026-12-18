@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 
+from tinyllm.kv_cache import BlockTable
 from tinyllm.model_executor.interfaces import (
     AsyncBatchOutput,
-    ScheduledKVState,
     ScheduledRequestInput,
     SyncBatchOutput,
 )
@@ -78,7 +78,7 @@ class FakeBackend:
         outputs = self.execute_batch(
             resolved, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
         )
-        for row, (token, _, _) in zip(rows, outputs):
+        for row, (token, _) in zip(rows, outputs):
             if row.request_id and token is not None:
                 prev_tokens[row.request_id] = token
         return SyncBatchOutput(outputs)
@@ -89,7 +89,7 @@ class FakeBackend:
         *,
         prefill_backend: str = "packed",
         finished_req_ids: Iterable[str] = (),
-    ) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
+    ) -> list[tuple[int | None, bool]]:
         cursors = self._decode_cursor_map()
         for req_id in finished_req_ids:
             cursors.pop(req_id, None)
@@ -98,67 +98,59 @@ class FakeBackend:
             try:
                 return self.decode_step(
                     [row.tokens[0] for row in rows],
-                    [row.state for row in rows],
+                    [row.block_table for row in rows],
                 )
             finally:
                 self._active_decode_req_ids = []
         if not any(row.decode for row in rows):
             results = self.prefill_chunk(
                 [row.tokens for row in rows],
-                [row.state for row in rows],
+                [row.block_table for row in rows],
                 [row.sample for row in rows],
                 prefill_backend=prefill_backend,
             )
-            for row, (token, _) in zip(rows, results):
+            for row, token in zip(rows, results):
                 if token is not None and row.request_id:
                     cursors[row.request_id] = 1
-            return [(token, state, False) for token, state in results]
-        outputs: list[tuple[int | None, ScheduledKVState | None, bool]] = []
+            return [(token, False) for token in results]
+        outputs: list[tuple[int | None, bool]] = []
         for row in rows:
             if row.decode:
-                outputs.append(self._decode_token(row.state, row.request_id))
+                outputs.append(self._decode_token(row.request_id))
             else:
-                token, state = self._prefill_token(row.state, row.sample)
+                token = self._prefill_token(row.sample)
                 if token is not None and row.request_id:
                     cursors[row.request_id] = 1
-                outputs.append((token, state, False))
+                outputs.append((token, False))
         return outputs
 
     @staticmethod
-    def _prefill_token(
-        state: ScheduledKVState | None, sample: bool
-    ) -> tuple[int | None, ScheduledKVState | None]:
-        if sample:
-            return ord("O"), state
-        return None, state
+    def _prefill_token(sample: bool) -> int | None:
+        return ord("O") if sample else None
 
     def prefill_chunk(
         self,
         token_chunks: Sequence[Sequence[int]],
-        states: Sequence[ScheduledKVState | None],
+        tables: Sequence[BlockTable | None],
         final_chunks: Sequence[bool],
         *,
         prefill_backend: str = "hf",
-    ) -> list[tuple[int | None, ScheduledKVState | None]]:
-        return [self._prefill_token(state, final) for state, final in zip(states, final_chunks)]
+    ) -> list[int | None]:
+        return [self._prefill_token(final) for final in final_chunks]
 
     def decode_step(
         self,
         tokens: Sequence[int],
-        states: Sequence[ScheduledKVState | None],
-    ) -> list[tuple[int, ScheduledKVState | None, bool]]:
+        tables: Sequence[BlockTable | None],
+    ) -> list[tuple[int, bool]]:
         req_ids = self.__dict__.get("_active_decode_req_ids") or ("",) * len(tokens)
-        return [
-            self._decode_token(state, req_id) for _, state, req_id in zip(tokens, states, req_ids)
-        ]
+        return [self._decode_token(req_id) for _, req_id in zip(tokens, req_ids)]
 
-    def _decode_token(
-        self, state: ScheduledKVState | None, request_id: str = ""
-    ) -> tuple[int, ScheduledKVState | None, bool]:
+    def _decode_token(self, request_id: str = "") -> tuple[int, bool]:
         cursors = self._decode_cursor_map()
         index = cursors.get(request_id, 1)
         if index >= len(_DECODE_RESPONSE):
-            return 0, state, True
+            return 0, True
         next_index = index + 1
         cursors[request_id] = next_index
-        return ord(_DECODE_RESPONSE[index]), state, next_index >= len(_DECODE_RESPONSE)
+        return ord(_DECODE_RESPONSE[index]), next_index >= len(_DECODE_RESPONSE)

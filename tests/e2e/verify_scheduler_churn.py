@@ -34,8 +34,8 @@ def wait_requests(requests: Sequence[object], timeout: float) -> set[int]:
     page_ids: set[int] = set()
     while not all(request.ready.is_set() for request in requests):
         for request in requests:
-            if request.state is not None:
-                page_ids.update(request.state.block_table.block_ids)
+            if request.block_table is not None:
+                page_ids.update(request.block_table.block_ids)
         if time.monotonic() >= deadline:
             unfinished = [r.request_id for r in requests if not r.ready.is_set()]
             raise TimeoutError(f"requests did not finish in time: {unfinished}")
@@ -54,9 +54,9 @@ def wait_requests(requests: Sequence[object], timeout: float) -> set[int]:
 def used_block_ids(requests: Sequence[object]) -> set[int]:
     ids: set[int] = set()
     for request in requests:
-        state = request.state
-        if state is not None:
-            ids.update(state.block_table.block_ids)
+        table = request.block_table
+        if table is not None:
+            ids.update(table.block_ids)
     return ids
 
 
@@ -105,7 +105,7 @@ def main() -> int:
         engine.start()
         wave1 = [engine.submit(prompt, args.max_tokens) for prompt in args.prompts[:2]]
         wait_until(
-            lambda: any(req.status == RequestStatus.RUNNING and req.state is not None for req in wave1),
+            lambda: any(req.status == RequestStatus.RUNNING and req.block_table is not None for req in wave1),
             args.timeout,
             "the first wave to finish prefill and enter decode",
         )
@@ -115,8 +115,8 @@ def main() -> int:
         wave2 = [engine.submit(prompt, args.max_tokens) for prompt in args.prompts[2:]]
         wait_until(
             lambda: (
-                all(req.status == RequestStatus.RUNNING and req.state is not None for req in wave1)
-                and all(req.status == RequestStatus.RUNNING and req.state is not None for req in wave2)
+                all(req.status == RequestStatus.RUNNING and req.block_table is not None for req in wave1)
+                and all(req.status == RequestStatus.RUNNING and req.block_table is not None for req in wave2)
             ),
             args.timeout,
             "wave 2 to finish prefill while wave 1 is still decoding",
@@ -146,7 +146,7 @@ def main() -> int:
         reused_requests = [engine.submit(prompt, args.reuse_max_tokens)
                            for prompt in args.prompts]
         wait_until(
-            lambda: any(req.state is not None for req in reused_requests),
+            lambda: any(req.block_table is not None for req in reused_requests),
             args.timeout,
             "the reuse wave to allocate KV pages",
         )

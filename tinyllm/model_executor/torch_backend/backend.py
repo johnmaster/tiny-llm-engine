@@ -20,9 +20,8 @@ from ..adapters import resolve_model_adapter
 from ..interfaces import (
     BackendBatchOutOfMemory,
     BackendFatalError,
-    ScheduledRequestInput,
     RequestBatchError,
-    ScheduledKVState,
+    ScheduledRequestInput,
     is_eos_token,
 )
 from . import paged_forward
@@ -40,19 +39,17 @@ class AsyncTorchBatchOutput:
         self,
         *,
         torch: Any,
-        states: list[ScheduledKVState | None],
         sample_flags: list[bool],
         sampled_token_ids: Any | None,
         eos_token_id: int | Sequence[int] | None,
         copy_stream: Any | None,
     ) -> None:
-        self.states = states
         self._sample_flags = sample_flags
         self._eos_token_id = eos_token_id
         self._sampled_token_ids = sampled_token_ids
         self._sampled_cpu: Any | None = None
         self._ready_event: Any | None = None
-        self._output: list[tuple[int | None, ScheduledKVState | None, bool]] | None = None
+        self._output: list[tuple[int | None, bool]] | None = None
 
         if sampled_token_ids is not None and sampled_token_ids.numel() > 0:
             if copy_stream is not None and sampled_token_ids.is_cuda:
@@ -71,7 +68,7 @@ class AsyncTorchBatchOutput:
             else:
                 self._sampled_cpu = sampled_token_ids.to("cpu")
 
-    def get_output(self) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
+    def get_output(self) -> list[tuple[int | None, bool]]:
         if self._output is not None:
             return self._output
         if self._ready_event is not None:
@@ -81,11 +78,11 @@ class AsyncTorchBatchOutput:
         sampled_iter = (
             iter(self._sampled_cpu.tolist()) if self._sampled_cpu is not None else iter(())
         )
-        outputs: list[tuple[int | None, ScheduledKVState | None, bool]] = []
-        for sample, state in zip(self._sample_flags, self.states):
+        outputs: list[tuple[int | None, bool]] = []
+        for sample in self._sample_flags:
             token = int(next(sampled_iter)) if sample else None
             done = token is not None and is_eos_token(token, self._eos_token_id)
-            outputs.append((token, state, done))
+            outputs.append((token, done))
         self._output = outputs
         return outputs
 
@@ -715,15 +712,14 @@ class TorchCausalLMBackend:
                 "Triton paged prefill requires a registered model adapter for this architecture"
             )
 
-    def _validate_row(
+    def _validate_row_tokens(
         self,
         row: int,
         tokens: Sequence[int],
-        state: ScheduledKVState | None,
         *,
         request_id: str = "",
         placeholder_input: bool = False,
-    ) -> BlockTable | None:
+    ) -> None:
         if len(tokens) == 0:
             raise RequestBatchError(row, "prefill chunks must contain at least one token")
         if placeholder_input:
@@ -740,17 +736,6 @@ class TorchCausalLMBackend:
             for token in tokens
         ):
             raise RequestBatchError(row, "token ID is outside the model vocabulary")
-        table = None
-        if state is not None:
-            if not isinstance(state, ScheduledKVState):
-                raise RequestBatchError(row, "invalid sequence state")
-            table = state.block_table
-        if table is not None:
-            try:
-                self.kv_cache.manager.validate_table(table)
-            except ValueError as exc:
-                raise RequestBatchError(row, str(exc)) from exc
-        return table
 
     @contextmanager
     def _execution_scope(self) -> Iterator[None]:
@@ -870,15 +855,13 @@ class TorchCausalLMBackend:
         old_lengths: list[int] = []
         query_lengths: list[int] = []
         for idx, row in enumerate(rows):
-            table = self._validate_row(
+            self._validate_row_tokens(
                 idx,
                 row.tokens,
-                row.state,
                 request_id=row.request_id,
                 placeholder_input=row.placeholder_input,
             )
-            if table is None:
-                table = row.block_table
+            table = row.block_table
             if table is None:
                 raise RequestBatchError(idx, "missing scheduler-allocated KV block table")
             try:
@@ -911,7 +894,6 @@ class TorchCausalLMBackend:
                 self.clear_finished_requests(finished)
             return AsyncTorchBatchOutput(
                 torch=self.torch,
-                states=[],
                 sample_flags=[],
                 sampled_token_ids=None,
                 eos_token_id=self.eos_token_id,
@@ -1046,13 +1028,8 @@ class TorchCausalLMBackend:
                 raise BackendFatalError("model returned the wrong number of packed logits")
             sampled_tensor = logits.argmax(dim=-1) if sampled_positions else None
             self._record_sampled_tokens(sampled_req_ids, sampled_tensor)
-            states: list[ScheduledKVState | None] = [
-                row.state if row.state is not None else ScheduledKVState(table)
-                for row, table in zip(rows, tables)
-            ]
         return AsyncTorchBatchOutput(
             torch=torch,
-            states=states,
             sample_flags=[row.sample for row in rows],
             sampled_token_ids=sampled_tensor,
             eos_token_id=self.eos_token_id,
@@ -1151,13 +1128,8 @@ class TorchCausalLMBackend:
             self._record_sampled_tokens(sampled_req_ids, sampled_tensor)
             if logits_capture is not None:
                 logits_capture.extend(logits.detach().float().cpu().unbind(dim=0))
-            states_out: list[ScheduledKVState | None] = [
-                row.state if row.state is not None else ScheduledKVState(table)
-                for row, table in zip(rows, tables)
-            ]
         return AsyncTorchBatchOutput(
             torch=torch,
-            states=states_out,
             sample_flags=final_chunks,
             sampled_token_ids=sampled_tensor,
             eos_token_id=self.eos_token_id,
@@ -1223,13 +1195,8 @@ class TorchCausalLMBackend:
             if sampled_tensor.shape[0] != len(rows):
                 raise BackendFatalError("model returned the wrong decode batch size")
             self._record_sampled_tokens([row.request_id for row in rows], sampled_tensor)
-            states_out: list[ScheduledKVState | None] = [
-                row.state if row.state is not None else ScheduledKVState(table)
-                for row, table in zip(rows, working)
-            ]
         return AsyncTorchBatchOutput(
             torch=self.torch,
-            states=states_out,
             sample_flags=[True] * len(rows),
             sampled_token_ids=sampled_tensor,
             eos_token_id=self.eos_token_id,
@@ -1320,7 +1287,7 @@ class TorchCausalLMBackend:
         *,
         prefill_backend: str = "packed",
         finished_req_ids: Iterable[str] = (),
-    ) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
+    ) -> list[tuple[int | None, bool]]:
         """Run a scheduled batch synchronously and return host-side results."""
         return self.execute_batch_async(
             rows,

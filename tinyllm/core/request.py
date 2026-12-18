@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING
 from .request_status import RequestStatus
 
 if TYPE_CHECKING:
+    from ..kv_cache.interfaces import BlockTable
     from ..kv_cache.prefix_cache import PrefixMatch
-    from ..model_executor.interfaces import ScheduledKVState
 
 _request_ids = count(1)
 
@@ -34,7 +34,7 @@ class Request:
     prefill_chunks: int = 0
     released_block_ids: list[int] = field(default_factory=list)
     prefix_match: PrefixMatch | None = field(default=None, repr=False)
-    state: ScheduledKVState | None = None
+    block_table: BlockTable | None = None
     status: RequestStatus = RequestStatus.WAITING
     error: str | None = None
     ready: Event = field(default_factory=Event, repr=False)

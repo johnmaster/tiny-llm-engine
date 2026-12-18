@@ -23,23 +23,20 @@ class _BlockBackend(FakeBackend):
     def execute_batch(self, rows, *, prefill_backend="hf", finished_req_ids=()):
         if any(row.decode for row in rows) and not all(row.decode for row in rows):
             results = self.prefill_chunk(
-                [row.tokens for row in rows], [row.state for row in rows],
+                [row.tokens for row in rows], [row.block_table for row in rows],
                 [row.sample for row in rows],
                 prefill_backend=prefill_backend,
             )
-            return [(token, state, False) for token, state in results]
+            return [(token, False) for token in results]
         return super().execute_batch(
             rows, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
         )
 
-    def prefill_chunk(self, token_chunks, states, final_chunks, *, prefill_backend="hf"):
-        return [
-            (1 if final else None, state)
-            for state, final in zip(states, final_chunks)
-        ]
+    def prefill_chunk(self, token_chunks, tables, final_chunks, *, prefill_backend="hf"):
+        return [1 if final else None for final in final_chunks]
 
-    def decode_step(self, tokens, states):
-        return [(1, state, False) for state in states]
+    def decode_step(self, tokens, tables):
+        return [(1, False) for _ in tables]
 
 
 class SchedulerAdmissionTest(TestCase):
@@ -136,8 +133,8 @@ class SchedulerAdmissionTest(TestCase):
         self.assertEqual((short.num_computed_tokens, long.num_computed_tokens), (2, 2))
         self.assertEqual(short.output_tokens, [1, 1])
         self.assertEqual(long.output_tokens, [])
-        self.assertEqual(short.state.block_table.token_count, 2)
-        self.assertEqual(long.state.block_table.token_count, 2)
+        self.assertEqual(short.block_table.token_count, 2)
+        self.assertEqual(long.block_table.token_count, 2)
 
     def test_running_prefills_leave_token_budget_for_a_later_decode(self):
         for async_scheduling in (False, True):
@@ -482,7 +479,7 @@ class SchedulerAdmissionTest(TestCase):
         request = scheduler.add_request("abcd", max_tokens=2)
         peer = scheduler.add_request("e", max_tokens=3)
         scheduler.step()
-        peer_table = peer.state.block_table
+        peer_table = peer.block_table
         manager = backend.kv_cache.manager
         held = manager.allocate(manager.block_size)
         self.addCleanup(manager.release, held)
@@ -506,7 +503,7 @@ class SchedulerAdmissionTest(TestCase):
         first = scheduler.add_request("abcd", max_tokens=2)
         peer = scheduler.add_request("efgh", max_tokens=2)
         scheduler.step()
-        peer_table = peer.state.block_table
+        peer_table = peer.block_table
         newcomer = scheduler.add_request("i", max_tokens=1)
 
         with patch.object(backend, "decode_step", wraps=backend.decode_step) as decode:
@@ -603,10 +600,10 @@ class SchedulerAdmissionTest(TestCase):
         self.assertEqual(backend.kv_cache.manager.free_blocks, 1)
         decode_step = backend.decode_step
 
-        def decode(tokens, states):
-            if any(state is needs_block.state for state in states):
+        def decode(tokens, tables):
+            if any(table is needs_block.block_table for table in tables):
                 raise BackendBatchOutOfMemory("device OOM during decode")
-            return decode_step(tokens, states)
+            return decode_step(tokens, tables)
 
         with patch.object(backend, "decode_step", side_effect=decode) as run:
             scheduler.step()
@@ -664,7 +661,7 @@ class SchedulerAdmissionTest(TestCase):
         urgent = scheduler.add_request("fghi", max_tokens=2, priority=-1)
         scheduler.step()
         self.assertEqual(low.output_tokens, [1, 1])
-        low_table = low.state.block_table
+        low_table = low.block_table
         manager = backend.kv_cache.manager
         held = manager.allocate(manager.block_size)
         self.addCleanup(manager.release, held)
@@ -695,21 +692,21 @@ class SchedulerAdmissionTest(TestCase):
         manager = backend.kv_cache.manager
         original_decode = backend.decode_step
 
-        def decode(tokens, states):
-            outputs = original_decode(tokens, states)
-            return [(token + 1, state, done) for token, (_, state, done) in zip(tokens, outputs)]
+        def decode(tokens, tables):
+            outputs = original_decode(tokens, tables)
+            return [(token + 1, done) for token, (_, done) in zip(tokens, outputs)]
 
         with patch.object(backend, "decode_step", side_effect=decode) as decode_step:
             scheduler.step()
             self.assertEqual(second.output_tokens, [1, 2])
-            released_table = second.state.block_table
+            released_table = second.block_table
             held = manager.allocate(2 * manager.block_size)
             self.addCleanup(manager.release, held)
 
             scheduler.step()
             self.assertEqual(first.status, "finished")
             self.assertEqual(second.status, "preempted")
-            self.assertIsNone(second.state)
+            self.assertIsNone(second.block_table)
             self.assertTrue(released_table.released)
             self.assertFalse(second.ready.is_set())
 
@@ -720,8 +717,8 @@ class SchedulerAdmissionTest(TestCase):
 
             def prefill_with_next_token(chunks, *args, **kwargs):
                 results = original_prefill(chunks, *args, **kwargs)
-                return [(chunk[-1] + 1 if token is not None else None, state)
-                        for chunk, (token, state) in zip(chunks, results)]
+                return [chunk[-1] + 1 if token is not None else None
+                        for chunk, token in zip(chunks, results)]
 
             with patch.object(backend, "prefill_chunk", side_effect=prefill_with_next_token) as prefill:
                 scheduler.step()
@@ -861,11 +858,11 @@ class SchedulerAdmissionTest(TestCase):
         with patch.object(backend, "prefill_chunk", wraps=original) as prefill:
             scheduler.step()
         prefill.assert_called_once()
-        chunks, states, finals = prefill.call_args.args
+        chunks, tables, finals = prefill.call_args.args
         self.assertEqual(chunks, [list(b"abcd")])
         self.assertEqual(finals, [True])
         self.assertEqual(prefill.call_args.kwargs, {"prefill_backend": "packed"})
-        self.assertEqual(states[0].block_table.token_count, 4)
+        self.assertEqual(tables[0].token_count, 4)
         self.assertEqual(request.status, "finished")
 
     def test_fatal_mixed_batch_stops_backend_and_wakes_waiting_requests(self):

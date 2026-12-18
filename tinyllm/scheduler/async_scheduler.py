@@ -52,7 +52,7 @@ class AsyncScheduler(Scheduler):
 
         # Only cache blocks whose tokens have both completed execution and been
         # confirmed on the host. Preempted requests are skipped.
-        if status_before_update == RequestStatus.RUNNING and req.state is not None:
+        if status_before_update == RequestStatus.RUNNING and req.block_table is not None:
             confirmed = min(
                 req.num_computed_tokens - req.num_in_flight_tokens,
                 req.num_computed_tokens - req.num_output_placeholders,

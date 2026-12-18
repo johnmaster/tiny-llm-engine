@@ -13,11 +13,11 @@ from tinyllm.core import RequestStatus
 from tinyllm.engine import LLMEngine
 from tinyllm.kv_cache import PagedKVCacheManager
 from tests.unit.fake_backend import FakeBackend
+from tinyllm.model_executor import interfaces as executor_interfaces
 from tinyllm.model_executor.interfaces import (
     BackendBatchOutOfMemory,
-    ScheduledRequestInput,
     RequestBatchError,
-    ScheduledKVState,
+    ScheduledRequestInput,
     SyncBatchOutput,
     is_eos_token,
 )
@@ -58,15 +58,14 @@ class _SchedulerManagedKVBackend(FakeBackend):
                 tok_in = prev[row.request_id]
             else:
                 tok_in = int(row.tokens[-1])
-            state = row.state if row.state is not None else ScheduledKVState(row.block_table)
             if row.sample:
                 sampled = (tok_in + 1) % 250 + 1
                 if row.request_id:
                     prev[row.request_id] = sampled
                 done = is_eos_token(sampled, self.eos_token_id)
-                outputs.append((sampled, state, done))
+                outputs.append((sampled, done))
             else:
-                outputs.append((None, state, False))
+                outputs.append((None, False))
         return outputs
 
     def execute_batch_async(self, rows, *, prefill_backend="packed", finished_req_ids=()):
@@ -379,7 +378,6 @@ class GPUInputBatchTest(TestCase):
 
         row1 = ScheduledRequestInput(
             [10, 11, 12],
-            ScheduledKVState(t1),
             True,
             False,
             request_id="req-1",
@@ -389,7 +387,6 @@ class GPUInputBatchTest(TestCase):
         )
         row2 = ScheduledRequestInput(
             [20, 21, 22, 23, 24],
-            ScheduledKVState(t2),
             True,
             False,
             request_id="req-2",
@@ -444,7 +441,6 @@ class GPUInputBatchTest(TestCase):
         self.assertEqual(len(b2_more), 1)
         row2_next = ScheduledRequestInput(
             [25, 26, 27, 28],
-            ScheduledKVState(t2),
             True,
             False,
             request_id="req-2",
@@ -484,9 +480,9 @@ class GPUInputBatchTest(TestCase):
         self.addCleanup(manager.release, t2)
 
         batch.update_states([
-            ScheduledRequestInput([1, 2, 3, 4], ScheduledKVState(t1), True, False,
+            ScheduledRequestInput([1, 2, 3, 4], True, False,
                        request_id="req-1", block_table=t1, new_block_ids=tuple(b1), old_token_count=0),
-            ScheduledRequestInput([5, 6, 7, 8], ScheduledKVState(t2), True, False,
+            ScheduledRequestInput([5, 6, 7, 8], True, False,
                        request_id="req-2", block_table=t2, new_block_ids=tuple(b2), old_token_count=0),
         ])
 
@@ -494,9 +490,9 @@ class GPUInputBatchTest(TestCase):
         t1, b1_extra, _ = manager.allocate_slots(t1, 1)
         t3, b3, _ = manager.allocate_slots(None, 8)
         failing_rows = [
-            ScheduledRequestInput([9], ScheduledKVState(t1), True, True,
+            ScheduledRequestInput([9], True, True,
                        request_id="req-1", block_table=t1, new_block_ids=tuple(b1_extra), old_token_count=4),
-            ScheduledRequestInput([10] * 8, ScheduledKVState(t3), True, False,
+            ScheduledRequestInput([10] * 8, True, False,
                        request_id="req-3", block_table=t3, new_block_ids=tuple(b3), old_token_count=0),
         ]
         with self.assertRaises(BackendBatchOutOfMemory):
@@ -521,7 +517,7 @@ class GPUInputBatchTest(TestCase):
         t3_retry, b3_retry, _ = manager.allocate_slots(None, 4)
         self.addCleanup(manager.release, t3_retry)
         retry_row = ScheduledRequestInput(
-            [10] * 4, ScheduledKVState(t3_retry), False, False,
+            [10] * 4, False, False,
             request_id="req-3", block_table=t3_retry, new_block_ids=tuple(b3_retry), old_token_count=0,
         )
         with batch.transaction([retry_row], finished_req_ids={"req-2"}):
@@ -683,20 +679,20 @@ class StartupMemoryProfilingTest(TestCase):
         manager = PagedKVCacheManager(num_blocks=4, block_size=4)
         backend.kv_cache = SimpleNamespace(manager=manager)
 
+        self.assertFalse(hasattr(executor_interfaces, "ScheduledKVState"))
         self.assertFalse(hasattr(TorchCausalLMBackend, "prefill_chunk"))
         self.assertFalse(hasattr(TorchCausalLMBackend, "decode_step"))
         self.assertFalse(hasattr(TorchCausalLMBackend, "scheduler_managed_kv"))
         self.assertFalse(hasattr(TorchCausalLMBackend, "release_state"))
         self.assertFalse(hasattr(PagedKVCacheManager, "reserve_batch"))
 
-        unmanaged_row = ScheduledRequestInput([1, 2], None, sample=True, decode=False)
+        unmanaged_row = ScheduledRequestInput([1, 2], sample=True, decode=False)
         with self.assertRaisesRegex(RequestBatchError, "missing scheduler-allocated KV block table"):
             backend._validate_managed_rows([unmanaged_row])
 
         table, _, _ = manager.allocate_slots(None, 2)
         mismatched_row = ScheduledRequestInput(
             [1, 2],
-            ScheduledKVState(table),
             sample=True,
             decode=False,
             block_table=table,

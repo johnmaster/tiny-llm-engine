@@ -6,7 +6,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Sequence
 
 from tinyllm.kv_cache import BlockTable
-from tinyllm.model_executor.interfaces import ScheduledKVState, ScheduledRequestInput
+from tinyllm.model_executor.interfaces import ScheduledRequestInput
 from tinyllm.model_executor.torch_backend.paged_forward import prepare_paged_batch
 
 if TYPE_CHECKING:
@@ -84,7 +84,7 @@ def compare_paged_prefill(
             ]
     del dense_attention_capture
     cursors = [0] * len(prompts)
-    states: list[object | None] = [None] * len(prompts)
+    tables: list[BlockTable | None] = [None] * len(prompts)
     paged_tokens: list[int | None] = [None] * len(prompts)
     paged_logits: list[Any | None] = [None] * len(prompts)
     paged_layer_outputs: list[dict[int, Any]] = [{} for _ in prompts]
@@ -107,15 +107,13 @@ def compare_paged_prefill(
             backend._attention_output_capture = chunk_attention_capture
             batch_rows: list[ScheduledRequestInput] = []
             for index, chunk, final in zip(rows, chunks, final_chunks):
-                existing = states[index].block_table if states[index] is not None else None
+                existing = tables[index]
                 old_len = existing.token_count if existing is not None else 0
                 table, appended, _ = backend.kv_cache.manager.allocate_slots(existing, len(chunk))
-                state = ScheduledKVState(table)
-                states[index] = state
+                tables[index] = table
                 batch_rows.append(
                     ScheduledRequestInput(
                         chunk,
-                        state,
                         sample=final,
                         decode=False,
                         request_id=f"verify-{index}",
@@ -148,10 +146,9 @@ def compare_paged_prefill(
                             layer_output[local_row, len(chunk) - 1].float().cpu()
                         )
             del chunk_attention_capture
-            for index, chunk, final, (token, state, _), row_logits in zip(
+            for index, chunk, final, (token, _), row_logits in zip(
                 rows, chunks, final_chunks, outputs, chunk_logits
             ):
-                states[index] = state
                 cursors[index] += len(chunk)
                 if token is not None:
                     paged_tokens[index] = token
@@ -187,9 +184,9 @@ def compare_paged_prefill(
         }
     finally:
         backend._paged_context = None
-        for state in states:
-            if state is not None and not state.block_table.released:
-                backend.kv_cache.release(state.block_table)
+        for table in tables:
+            if table is not None and not table.released:
+                backend.kv_cache.release(table)
 
 
 def compare_paged_decode_batch(

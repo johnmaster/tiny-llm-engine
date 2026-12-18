@@ -34,23 +34,11 @@ def is_eos_token(token: int, eos_token_id: int | Sequence[int] | None) -> bool:
     return token == eos_token_id
 
 
-@dataclass
-class ScheduledKVState:
-    """Request KV block table ownership managed directly by the scheduler."""
-
-    block_table: BlockTable
-
-    @property
-    def token_count(self) -> int:
-        return self.block_table.token_count
-
-
 @dataclass(frozen=True)
 class ScheduledRequestInput:
-    """One request's token slice, KV state, and sampling and decode hints."""
+    """One request's token slice, KV block table, and sampling/decode hints."""
 
     tokens: Sequence[int]
-    state: ScheduledKVState | None
     sample: bool
     decode: bool
     request_id: str = ""
@@ -62,26 +50,20 @@ class ScheduledRequestInput:
 
 
 class AsyncBatchOutput(Protocol):
-    """Handle for an in-flight batch whose KV states are committed at launch."""
+    """Handle for an in-flight batch whose sampled tokens are copied asynchronously."""
 
-    @property
-    def states(self) -> Sequence[ScheduledKVState | None]: ...
-
-    def get_output(self) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
-        """Wait for the batch result to reach the host and return per-row outputs."""
+    def get_output(self) -> list[tuple[int | None, bool]]:
+        """Wait for the batch result to reach the host and return ``(token, done)`` per row."""
         ...
 
 
 class SyncBatchOutput:
     """Immediate ``AsyncBatchOutput`` adapter for synchronous backends."""
 
-    def __init__(
-        self, outputs: list[tuple[int | None, ScheduledKVState | None, bool]]
-    ) -> None:
+    def __init__(self, outputs: list[tuple[int | None, bool]]) -> None:
         self._outputs = outputs
-        self.states: list[ScheduledKVState | None] = [state for _, state, _ in outputs]
 
-    def get_output(self) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
+    def get_output(self) -> list[tuple[int | None, bool]]:
         return self._outputs
 
 
@@ -102,6 +84,6 @@ class ModelBackend(Protocol):
         *,
         prefill_backend: str = "packed",
         finished_req_ids: Iterable[str] = (),
-    ) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
-        """Return the sampled token, updated state, and stop flag for each row."""
+    ) -> list[tuple[int | None, bool]]:
+        """Return ``(sampled_token, done)`` for each scheduled row."""
         ...

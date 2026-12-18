@@ -17,10 +17,9 @@ try:
 except ImportError as exc:
     raise SkipTest(f"Qwen3 tests require Transformers with Qwen3 support: {exc}") from exc
 
-from tinyllm.kv_cache import KVCacheOutOfBlocks
+from tinyllm.kv_cache import BlockTable, KVCacheOutOfBlocks
 from tinyllm.model_executor.interfaces import (
     BackendBatchOutOfMemory,
-    ScheduledKVState,
     ScheduledRequestInput,
 )
 from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
@@ -136,34 +135,31 @@ class Qwen3CheckpointTest(TestCase):
         ]
         prefill = backend.execute_batch(rows, prefill_backend="hf")
         try:
-            self.assertEqual([token for token, _, _ in prefill],
+            self.assertEqual([token for token, _ in prefill],
                              expected.logits[[0, 1], [3, 2]].argmax(dim=-1).tolist())
         finally:
-            for _, state, _ in prefill:
-                backend.kv_cache.release(state.block_table)
+            for row in rows:
+                backend.kv_cache.release(row.block_table)
 
     def _alloc_row(
         self,
         backend: TorchCausalLMBackend,
         tokens: list[int],
-        state: ScheduledKVState | None = None,
+        table: BlockTable | None = None,
         *,
         sample: bool = True,
         decode: bool = False,
         request_id: str = "",
     ) -> ScheduledRequestInput:
-        existing = state.block_table if state is not None else None
-        old_len = existing.token_count if existing is not None else 0
-        table, appended, cow = backend.kv_cache.manager.allocate_slots(existing, len(tokens))
-        kv_state = state if state is not None else ScheduledKVState(table)
+        old_len = table.token_count if table is not None else 0
+        allocated, appended, cow = backend.kv_cache.manager.allocate_slots(table, len(tokens))
         return ScheduledRequestInput(
             tokens,
-            kv_state,
             sample=sample,
             decode=decode,
             request_id=request_id,
-            block_table=table,
-            new_block_ids=tuple(table.block_ids if (existing is None or cow) else appended),
+            block_table=allocated,
+            new_block_ids=tuple(allocated.block_ids if (table is None or cow) else appended),
             old_token_count=old_len,
             resumed_from_preemption=cow,
         )
@@ -176,8 +172,8 @@ class Qwen3CheckpointTest(TestCase):
                 backend.kv_cache.layer_pages(layer_idx, required_blocks=1)
 
         row = self._alloc_row(backend, [2, 3], sample=True, decode=False, request_id="r0")
-        [(_, state, _)] = backend.execute_batch([row], prefill_backend="hf")
-        backend.kv_cache.release(state.block_table)
+        backend.execute_batch([row], prefill_backend="hf")
+        backend.kv_cache.release(row.block_table)
 
     @torch.inference_mode()
     def test_packed_mixed_batch_matches_separate_execution(self):
@@ -185,41 +181,41 @@ class Qwen3CheckpointTest(TestCase):
         reference.save_pretrained(self.path)
         backend = self.load_backend()
         short = [2, 3, 4]
-        [(sampled, short_state, _)] = backend.execute_batch(
-            [self._alloc_row(backend, short, sample=True, decode=False, request_id="short")],
-            prefill_backend="hf",
-        )
-        self.addCleanup(backend.kv_cache.release, short_state.block_table)
+        short_row = self._alloc_row(backend, short, sample=True, decode=False, request_id="short")
+        short_table = short_row.block_table
+        self.addCleanup(backend.kv_cache.release, short_table)
+        [(sampled, _)] = backend.execute_batch([short_row], prefill_backend="hf")
 
         rows = [
             self._alloc_row(
-                backend, [sampled], short_state, sample=True, decode=True, request_id="short"
+                backend, [sampled], short_table, sample=True, decode=True, request_id="short"
             ),
             self._alloc_row(
                 backend, [6, 7, 8], None, sample=False, decode=False, request_id="long"
             ),
         ]
+        long_table = rows[1].block_table
+        self.addCleanup(backend.kv_cache.release, long_table)
         with patch.object(backend.model, "forward", wraps=backend.model.forward) as forward:
-            [(short_token, _, _), (partial_token, long_state, _)] = backend.execute_batch(rows)
+            [(short_token, _), (partial_token, _)] = backend.execute_batch(rows)
             forward.assert_called_once()
             inputs = forward.call_args.kwargs
             self.assertEqual(inputs["input_ids"].tolist(), [sampled, 6, 7, 8])
             self.assertEqual(inputs["position_ids"].tolist(), [3, 0, 1, 2])
             self.assertEqual(inputs["logits_indices"].tolist(), [0])
-        self.addCleanup(backend.kv_cache.release, long_state.block_table)
         self.assertIsNone(partial_token)
         expected = reference(torch.tensor([[*short, sampled]])).logits[0, -1].argmax().item()
         self.assertEqual(short_token, expected)
-        self.assertEqual(short_state.token_count, 4)
+        self.assertEqual(short_table.token_count, 4)
 
-        [(long_token, _, _)] = backend.execute_batch([
+        [(long_token, _)] = backend.execute_batch([
             self._alloc_row(
-                backend, [9, 10], long_state, sample=True, decode=False, request_id="long"
+                backend, [9, 10], long_table, sample=True, decode=False, request_id="long"
             ),
         ])
         expected = reference(torch.tensor([[6, 7, 8, 9, 10]])).logits[0, -1].argmax().item()
         self.assertEqual(long_token, expected)
-        self.assertEqual(long_state.token_count, 5)
+        self.assertEqual(long_table.token_count, 5)
 
     @torch.inference_mode()
     def test_packed_batch_can_compute_chunks_without_sampling(self):
@@ -229,12 +225,12 @@ class Qwen3CheckpointTest(TestCase):
             self._alloc_row(backend, [2, 3, 4], sample=False, decode=False, request_id="r0"),
             self._alloc_row(backend, [5], sample=False, decode=False, request_id="r1"),
         ]
+        for row in rows:
+            self.addCleanup(backend.kv_cache.release, row.block_table)
         with patch.object(backend.model.lm_head, "forward", wraps=backend.model.lm_head.forward) as head:
             results = backend.execute_batch(rows)
-        for _, state, _ in results:
-            self.addCleanup(backend.kv_cache.release, state.block_table)
-        self.assertEqual([token for token, _, _ in results], [None, None])
-        self.assertEqual([state.token_count for _, state, _ in results], [3, 1])
+        self.assertEqual([token for token, _ in results], [None, None])
+        self.assertEqual([row.block_table.token_count for row in rows], [3, 1])
         self.assertEqual(head.call_args.args[0].size(0), 0)
 
     def test_native_backend_uses_all_generation_config_eos_ids(self):
@@ -244,25 +240,23 @@ class Qwen3CheckpointTest(TestCase):
         backend = self.load_backend()
         self.assertEqual(backend.eos_token_id, [1, 3])
 
-        prefilled = backend.execute_batch(
-            [
-                self._alloc_row(backend, [2], sample=True, decode=False, request_id="r0"),
-                self._alloc_row(backend, [2], sample=True, decode=False, request_id="r1"),
-            ],
-            prefill_backend="hf",
-        )
-        states = [state for _, state, _ in prefilled]
-        for state in states:
-            self.addCleanup(backend.kv_cache.release, state.block_table)
+        prefill_rows = [
+            self._alloc_row(backend, [2], sample=True, decode=False, request_id="r0"),
+            self._alloc_row(backend, [2], sample=True, decode=False, request_id="r1"),
+        ]
+        tables = [row.block_table for row in prefill_rows]
+        for table in tables:
+            self.addCleanup(backend.kv_cache.release, table)
+        backend.execute_batch(prefill_rows, prefill_backend="hf")
         decode_rows = [
-            self._alloc_row(backend, [2], states[0], sample=True, decode=True, request_id="r0"),
-            self._alloc_row(backend, [2], states[1], sample=True, decode=True, request_id="r1"),
+            self._alloc_row(backend, [2], tables[0], sample=True, decode=True, request_id="r0"),
+            self._alloc_row(backend, [2], tables[1], sample=True, decode=True, request_id="r1"),
         ]
         with patch.object(
             backend, "_decode_step_paged_tensor", return_value=torch.tensor([3, 4])
         ):
             decoded = backend.execute_batch(decode_rows, prefill_backend="hf")
-        self.assertEqual([(token, done) for token, _, done in decoded], [(3, True), (4, False)])
+        self.assertEqual(decoded, [(3, True), (4, False)])
 
     def test_cuda_graph_request_on_cpu_uses_the_eager_backend(self):
         self.reference_model().save_pretrained(self.path)
@@ -324,29 +318,21 @@ class Qwen3CheckpointTest(TestCase):
         self.assertIsNotNone(graph)
         store = backend.kv_cache
         prompts = [[2, 3, 4], [6, 7, 8, 9], [11, 12], [13, 14, 15, 16, 17]]
-        graph_states = [
-            state
-            for _, state, _ in backend.execute_batch(
-                [
-                    self._alloc_row(backend, p, sample=True, decode=False, request_id=f"g{i}")
-                    for i, p in enumerate(prompts)
-                ],
-                prefill_backend="hf",
-            )
+        graph_prefill = [
+            self._alloc_row(backend, p, sample=True, decode=False, request_id=f"g{i}")
+            for i, p in enumerate(prompts)
         ]
-        eager_states = [
-            state
-            for _, state, _ in backend.execute_batch(
-                [
-                    self._alloc_row(backend, p, sample=True, decode=False, request_id=f"e{i}")
-                    for i, p in enumerate(prompts)
-                ],
-                prefill_backend="hf",
-            )
+        eager_prefill = [
+            self._alloc_row(backend, p, sample=True, decode=False, request_id=f"e{i}")
+            for i, p in enumerate(prompts)
         ]
-        for state in graph_states + eager_states:
-            self.addCleanup(backend.kv_cache.release, state.block_table)
-        shared = store.manager.fork(graph_states[0].block_table)
+        graph_tables = [row.block_table for row in graph_prefill]
+        eager_tables = [row.block_table for row in eager_prefill]
+        for table in graph_tables + eager_tables:
+            self.addCleanup(backend.kv_cache.release, table)
+        backend.execute_batch(graph_prefill, prefill_backend="hf")
+        backend.execute_batch(eager_prefill, prefill_backend="hf")
+        shared = store.manager.fork(graph_tables[0])
         self.addCleanup(store.release, shared)
         shared_prefix = store.gather_layer(shared, 0)
         batches = [(0,), (0, 1), (0, 1, 2, 3), (3, 1, 0), (2, 0, 3), (1,), (0, 2)]
@@ -355,77 +341,69 @@ class Qwen3CheckpointTest(TestCase):
                 tokens = [5 + step + row for row in rows]
                 g_rows = [
                     self._alloc_row(
-                        backend, [tok], graph_states[row], sample=True, decode=True, request_id=f"g{row}"
+                        backend, [tok], graph_tables[row], sample=True, decode=True, request_id=f"g{row}"
                     )
                     for tok, row in zip(tokens, rows)
                 ]
                 e_rows = [
                     self._alloc_row(
-                        backend, [tok], eager_states[row], sample=True, decode=True, request_id=f"e{row}"
+                        backend, [tok], eager_tables[row], sample=True, decode=True, request_id=f"e{row}"
                     )
                     for tok, row in zip(tokens, rows)
                 ]
                 actual = backend.execute_batch(g_rows)
                 with patch.object(backend, "_decode_graph", None):
                     expected = backend.execute_batch(e_rows)
-                self.assertEqual(
-                    [(token, done) for token, _, done in actual],
-                    [(token, done) for token, _, done in expected],
-                )
-                for graph_state, eager_state in zip(graph_states, eager_states):
+                self.assertEqual(actual, expected)
+                for graph_table, eager_table in zip(graph_tables, eager_tables):
                     for layer in range(store.num_layers):
                         torch.testing.assert_close(
-                            store.gather_layer(graph_state.block_table, layer),
-                            store.gather_layer(eager_state.block_table, layer),
+                            store.gather_layer(graph_table, layer),
+                            store.gather_layer(eager_table, layer),
                         )
 
         self.assertEqual(graph.replays, len(batches))
         self.assertEqual(set(graph._captures), {1, 2, 4})
-        self.assertNotEqual(graph_states[0].block_table.block_ids[0], shared.block_ids[0])
+        self.assertNotEqual(graph_tables[0].block_ids[0], shared.block_ids[0])
         torch.testing.assert_close(store.gather_layer(shared, 0), shared_prefix, rtol=0, atol=0)
         self.assertIn("CUDA Graph replays: 7", backend.attention_summary())
 
     def test_allocate_slots_out_of_blocks_leaves_table_intact(self):
         self.reference_model().save_pretrained(self.path)
         backend = self.load_backend()
-        outputs = backend.execute_batch(
-            [
-                self._alloc_row(backend, [2, 3, 4, 5], sample=True, decode=False, request_id="r0"),
-                self._alloc_row(backend, [6, 7, 8, 9], sample=True, decode=False, request_id="r1"),
-            ],
-            prefill_backend="hf",
-        )
-        states = [state for _, state, _ in outputs]
+        prefill_rows = [
+            self._alloc_row(backend, [2, 3, 4, 5], sample=True, decode=False, request_id="r0"),
+            self._alloc_row(backend, [6, 7, 8, 9], sample=True, decode=False, request_id="r1"),
+        ]
+        tables = [row.block_table for row in prefill_rows]
         store = backend.kv_cache
-        for state in states:
-            self.addCleanup(backend.kv_cache.release, state.block_table)
+        for table in tables:
+            self.addCleanup(backend.kv_cache.release, table)
+        backend.execute_batch(prefill_rows, prefill_backend="hf")
         held = store.allocate(store.manager.free_blocks * store.block_size)
         self.addCleanup(store.release, held)
 
         with self.assertRaises(KVCacheOutOfBlocks):
-            store.manager.allocate_slots(states[0].block_table, 1)
-        self.assertEqual([state.token_count for state in states], [4, 4])
+            store.manager.allocate_slots(tables[0], 1)
+        self.assertEqual([table.token_count for table in tables], [4, 4])
         self.assertEqual(store.manager.free_blocks, 0)
 
     def test_paged_prefill_failure_preserves_existing_state_after_rollback(self):
         self.reference_model().save_pretrained(self.path)
         backend = self.load_backend()
-        outputs = backend.execute_batch(
-            [
-                self._alloc_row(backend, [2, 3, 4, 5], sample=False, decode=False, request_id="p0"),
-                self._alloc_row(backend, [6, 7, 8], sample=False, decode=False, request_id="p1"),
-            ],
-            prefill_backend="hf",
-        )
-        prefix_state, state = [item[1] for item in outputs]
-        self.addCleanup(backend.kv_cache.release, prefix_state.block_table)
-        self.addCleanup(backend.kv_cache.release, state.block_table)
+        prefill_rows = [
+            self._alloc_row(backend, [2, 3, 4, 5], sample=False, decode=False, request_id="p0"),
+            self._alloc_row(backend, [6, 7, 8], sample=False, decode=False, request_id="p1"),
+        ]
+        prefix_table, table = [row.block_table for row in prefill_rows]
+        self.addCleanup(backend.kv_cache.release, prefix_table)
+        self.addCleanup(backend.kv_cache.release, table)
+        backend.execute_batch(prefill_rows, prefill_backend="hf")
         store = backend.kv_cache
-        forked = store.manager.fork(prefix_state.block_table)
-        forked_state = ScheduledKVState(forked)
-        self.addCleanup(backend.kv_cache.release, forked_state.block_table)
+        forked = store.manager.fork(prefix_table)
+        self.addCleanup(backend.kv_cache.release, forked)
         snapshot = store.manager.snapshot()
-        preserved = tuple(tensor.clone() for tensor in store.gather_layer(state.block_table, 0))
+        preserved = tuple(tensor.clone() for tensor in store.gather_layer(table, 0))
         kernel = "tinyllm.model_executor.torch_backend.paged_forward.paged_prefill_attention"
         for error, expected in (
             (RuntimeError("forward failed"), RuntimeError),
@@ -433,14 +411,14 @@ class Qwen3CheckpointTest(TestCase):
         ):
             with self.subTest(error=type(error)), patch(kernel, side_effect=error):
                 t0, a0, _ = store.manager.allocate_slots(forked, 1)
-                t1, a1, _ = store.manager.allocate_slots(state.block_table, 1)
+                t1, a1, _ = store.manager.allocate_slots(table, 1)
                 rows = [
                     ScheduledRequestInput(
-                        [9], forked_state, sample=True, decode=False,
+                        [9], sample=True, decode=False,
                         request_id="f0", block_table=t0, new_block_ids=tuple(a0), old_token_count=4,
                     ),
                     ScheduledRequestInput(
-                        [10], state, sample=True, decode=False,
+                        [10], sample=True, decode=False,
                         request_id="p1", block_table=t1, new_block_ids=tuple(a1), old_token_count=3,
                     ),
                 ]
@@ -451,16 +429,16 @@ class Qwen3CheckpointTest(TestCase):
                 self.assertEqual(store.manager.snapshot(), snapshot)
                 self.assertEqual(forked.token_count, 4)
                 self.assertFalse(forked.released)
-                self.assertEqual(state.token_count, 3)
+                self.assertEqual(table.token_count, 3)
                 self.assertIsNone(backend._paged_context)
-                torch.testing.assert_close(store.gather_layer(state.block_table, 0), preserved)
+                torch.testing.assert_close(store.gather_layer(table, 0), preserved)
 
         rows = [
-            self._alloc_row(backend, [9], forked_state, sample=True, decode=False, request_id="f0"),
-            self._alloc_row(backend, [10], state, sample=True, decode=False, request_id="p1"),
+            self._alloc_row(backend, [9], forked, sample=True, decode=False, request_id="f0"),
+            self._alloc_row(backend, [10], table, sample=True, decode=False, request_id="p1"),
         ]
-        outputs = backend.execute_batch(rows, prefill_backend="hf")
-        self.assertEqual([result.token_count for _, result, _ in outputs], [5, 4])
+        backend.execute_batch(rows, prefill_backend="hf")
+        self.assertEqual([forked.token_count, table.token_count], [5, 4])
 
     @torch.inference_mode()
     def test_single_file_checkpoint_restores_tied_embeddings_and_auto_dtype(self):
