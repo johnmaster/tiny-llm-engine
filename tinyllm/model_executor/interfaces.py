@@ -1,7 +1,7 @@
 """Interface between scheduling and model execution."""
 
 from __future__ import annotations
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -101,6 +101,7 @@ class ModelBackend(Protocol):
         rows: Sequence[ScheduledRequestInput],
         *,
         prefill_backend: str = "packed",
+        finished_req_ids: Iterable[str] = (),
     ) -> list[tuple[int | None, object, bool]]:
         """Return the sampled token, updated state, and stop flag for each row."""
         ...

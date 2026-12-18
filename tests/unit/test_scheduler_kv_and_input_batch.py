@@ -29,7 +29,6 @@ class _SchedulerManagedKVBackend(FakeBackend):
     """Backend where Scheduler owns all KV block allocations (like TorchCausalLMBackend)."""
 
     supports_async_scheduling: bool = True
-    scheduler_managed_kv: bool = True
 
     def __init__(self, num_blocks: int, *, block_size: int = 4, eos_token_id=None) -> None:
         super().__init__()
@@ -679,3 +678,33 @@ class StartupMemoryProfilingTest(TestCase):
         self.assertLess(reserved_blocks, baseline_blocks)
         expected_bytes = int(total_mem * 0.85) - (model_weights + peak_activation + cg_bytes)
         self.assertEqual(reserved_blocks, expected_bytes // bytes_per_block)
+
+    def test_torch_backend_requires_scheduler_allocated_block_table(self):
+        backend = object.__new__(TorchCausalLMBackend)
+        backend._vocab_size = 100
+        backend._prev_sampled_tokens = {}
+        manager = PagedKVCacheManager(num_blocks=4, block_size=4)
+        backend.kv_cache = SimpleNamespace(manager=manager)
+
+        self.assertFalse(hasattr(TorchCausalLMBackend, "prefill_chunk"))
+        self.assertFalse(hasattr(TorchCausalLMBackend, "decode_step"))
+        self.assertFalse(hasattr(TorchCausalLMBackend, "scheduler_managed_kv"))
+        self.assertFalse(hasattr(PagedKVCacheManager, "reserve_batch"))
+
+        unmanaged_row = ScheduledRequestInput([1, 2], None, None, sample=True, decode=False)
+        with self.assertRaisesRegex(RequestBatchError, "missing scheduler-allocated KV block table"):
+            backend._validate_managed_rows([unmanaged_row])
+
+        table, _, _ = manager.allocate_slots(None, 2)
+        mismatched_row = ScheduledRequestInput(
+            [1, 2],
+            ScheduledKVState(table),
+            None,
+            sample=True,
+            decode=False,
+            block_table=table,
+            old_token_count=1,
+        )
+        with self.assertRaisesRegex(RequestBatchError, "does not match scheduled range"):
+            backend._validate_managed_rows([mismatched_row])
+        manager.release(table)

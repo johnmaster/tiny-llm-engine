@@ -52,9 +52,6 @@ class Scheduler:
         self._backend_error: str | None = None
         manager = getattr(getattr(backend, "kv_cache", None), "manager", None)
         self._kv_manager = manager
-        self._scheduler_allocates_kv = bool(
-            manager is not None and getattr(backend, "scheduler_managed_kv", False)
-        )
         watermark = self.config.kv_admission_watermark_blocks
         if watermark is None:
             pool_blocks = manager.num_blocks if manager is not None else 0
@@ -197,7 +194,7 @@ class Scheduler:
             allocations: dict[str, SlotAllocationRecord] = {}
             new_block_ids: dict[str, tuple[int, ...]] = {}
             replaced_rows: set[str] = set()
-            scheduled, remaining_tokens, reserved, preempted = self._schedule_running(
+            scheduled, remaining_tokens, preempted = self._schedule_running(
                 allocations=allocations,
                 new_block_ids=new_block_ids,
                 replaced_rows=replaced_rows,
@@ -212,7 +209,6 @@ class Scheduler:
                 resuming = self._admit_waiting(
                     scheduled,
                     remaining_tokens,
-                    reserved,
                     allocations=allocations,
                     new_block_ids=new_block_ids,
                     replaced_rows=replaced_rows,
@@ -343,27 +339,17 @@ class Scheduler:
             if req.status not in (RequestStatus.RUNNING, RequestStatus.CANCELLED):
                 continue
             if req.status == RequestStatus.RUNNING:
-                is_first_replay = (
-                    (req.request_id in resuming_ids)
-                    if self._scheduler_allocates_kv
-                    else (req.state is None)
-                )
-                if is_first_replay and req.output_tokens:
+                if req.request_id in resuming_ids and req.output_tokens:
                     self._replay_count += 1
                 req.prefill_chunks += int(not row.decode)
             req.state = state
             req.prefix_match = None
 
     def _call_backend_async(self, scheduler_output: SchedulerOutput) -> AsyncBatchOutput:
-        if self._scheduler_allocates_kv:
-            return self.backend.execute_batch_async(
-                scheduler_output.rows,
-                prefill_backend=self.config.prefill_backend,
-                finished_req_ids=scheduler_output.finished_req_ids,
-            )
         return self.backend.execute_batch_async(
             scheduler_output.rows,
             prefill_backend=self.config.prefill_backend,
+            finished_req_ids=scheduler_output.finished_req_ids,
         )
 
     def _call_backend_sync(
@@ -372,13 +358,11 @@ class Scheduler:
         *,
         finished_req_ids: set[str] | None = None,
     ) -> list[tuple[int | None, object, bool]]:
-        if self._scheduler_allocates_kv:
-            return self.backend.execute_batch(
-                rows,
-                prefill_backend=self.config.prefill_backend,
-                finished_req_ids=finished_req_ids or set(),
-            )
-        return self.backend.execute_batch(rows, prefill_backend=self.config.prefill_backend)
+        return self.backend.execute_batch(
+            rows,
+            prefill_backend=self.config.prefill_backend,
+            finished_req_ids=finished_req_ids or set(),
+        )
 
     def launch_batch_async(
         self,
@@ -618,7 +602,7 @@ class Scheduler:
             sub_new_blocks: dict[str, tuple[int, ...]] = {}
             sub_replaced: set[str] = set()
             with self._lock:
-                if self._scheduler_allocates_kv:
+                if self._kv_manager is not None:
                     alloc_failed: Exception | None = None
                     allocated_reqs: list[Request] = []
                     for req in sub_batch:
@@ -775,12 +759,11 @@ class Scheduler:
         allocations: dict[str, SlotAllocationRecord],
         new_block_ids: dict[str, tuple[int, ...]],
         replaced_rows: set[str],
-    ) -> tuple[dict[str, int], int, int, bool]:
-        """Plan ready decodes before other running work and allocate/budget KV pages."""
+    ) -> tuple[dict[str, int], int, bool]:
+        """Plan ready decodes before other running work and allocate KV pages."""
         manager = self._kv_manager
         scheduled: dict[str, int] = {}
         token_budget = self.config.max_num_batched_tokens
-        reserved = 0
         preempted = False
         pending = deque(
             sorted(
@@ -809,7 +792,7 @@ class Scheduler:
             if count <= 0:
                 pending.popleft()
                 continue
-            if self._scheduler_allocates_kv:
+            if manager is not None:
                 try:
                     self._allocate_slots_for_request(
                         req,
@@ -834,37 +817,10 @@ class Scheduler:
                     self._fail_requests([req], exc)
                     pending.popleft()
                     continue
-                scheduled[req.request_id] = count
-                token_budget -= count
-                pending.popleft()
-                continue
-
-            try:
-                blocks = self._append_blocks(req, count)
-            except ValueError as exc:
-                self._running.remove(req)
-                self._fail_requests([req], exc)
-                pending.popleft()
-                continue
-            if manager is not None and reserved + blocks > manager.free_blocks:
-                victim = self._preempt_running()
-                # A victim may already have a decode in this round's plan.
-                token_budget += scheduled.pop(victim.request_id, 0)
-                preempted = True
-                if victim is req:
-                    break
-                # A victim may have been an owner of a shared partial tail.
-                reserved = sum(
-                    self._append_blocks(row, scheduled[row.request_id])
-                    for row in self._running
-                    if row.request_id in scheduled
-                )
-                continue
             scheduled[req.request_id] = count
             token_budget -= count
-            reserved += blocks
             pending.popleft()
-        return scheduled, token_budget, reserved, preempted
+        return scheduled, token_budget, preempted
 
     def _preempt_running(self) -> Request:
         """Evict the lowest-priority or most recently admitted running request."""
@@ -1080,7 +1036,6 @@ class Scheduler:
         self,
         scheduled: dict[str, int],
         token_budget: int,
-        reserved: int,
         *,
         allocations: dict[str, SlotAllocationRecord],
         new_block_ids: dict[str, tuple[int, ...]],
@@ -1094,7 +1049,7 @@ class Scheduler:
             req = next(admission_order, self._waiting[0])
             watermark = self._kv_admission_watermark_blocks if self._running else 0
             try:
-                allocation = self._reserve_request(req, reserved + watermark, token_budget)
+                allocation = self._reserve_request(req, watermark, token_budget)
             except Exception as exc:
                 req.status = RequestStatus.FAILED
                 req.error = str(exc)
@@ -1103,8 +1058,8 @@ class Scheduler:
                 continue
             if allocation is None:
                 break
-            count, blocks = allocation
-            if self._scheduler_allocates_kv:
+            count, _ = allocation
+            if self._kv_manager is not None:
                 try:
                     self._allocate_slots_for_request(
                         req,
@@ -1120,8 +1075,6 @@ class Scheduler:
                     req.prefix_cached_tokens = 0
                     req._cached_prefix_blocks = 0
                     break
-            else:
-                reserved += blocks
             self._waiting.remove(req)
             if req.status == RequestStatus.PREEMPTED:
                 resuming.add(req.request_id)

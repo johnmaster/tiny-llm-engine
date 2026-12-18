@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 
 from tinyllm.kv_cache import PrefixMatch
@@ -46,8 +46,10 @@ class FakeBackend:
         rows: Sequence[ScheduledRequestInput],
         *,
         prefill_backend: str = "packed",
+        finished_req_ids: Iterable[str] = (),
     ) -> AsyncBatchOutput:
         """Resolve placeholder decode tokens from cached previous outputs."""
+        self.clear_prev_sampled(tuple(finished_req_ids))
         prev_tokens = self._prev_sampled_map()
         resolved: list[ScheduledRequestInput] = []
         for row in rows:
@@ -61,7 +63,9 @@ class FakeBackend:
                 )
             else:
                 resolved.append(row)
-        outputs = self.execute_batch(resolved, prefill_backend=prefill_backend)
+        outputs = self.execute_batch(
+            resolved, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
+        )
         for row, (token, _, _) in zip(rows, outputs):
             if row.request_id and token is not None:
                 prev_tokens[row.request_id] = token
@@ -72,6 +76,7 @@ class FakeBackend:
         rows: Sequence[ScheduledRequestInput],
         *,
         prefill_backend: str = "packed",
+        finished_req_ids: Iterable[str] = (),
     ) -> list[tuple[int | None, object, bool]]:
         if all(row.decode for row in rows):
             return self.decode_step([row.tokens[0] for row in rows], [row.state for row in rows])

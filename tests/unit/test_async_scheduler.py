@@ -18,6 +18,7 @@ from tinyllm.model_executor.interfaces import (
     BackendFatalError,
     ScheduledRequestInput,
     RequestBatchError,
+    ScheduledKVState,
     is_eos_token,
 )
 from tinyllm.scheduler import AsyncScheduler, Scheduler
@@ -69,34 +70,27 @@ class _AsyncBlockBackend(FakeBackend):
             return self._next_token_fn(tokens, table)
         return (int(tokens[-1]) + 1) % 250 + 1
 
-    def execute_batch(self, rows, *, prefill_backend="packed"):
-        manager = self.kv_cache.manager
-        tables = [
-            row.state.block_table
-            if row.state is not None
-            else getattr(row.prefix_match, "block_table", None)
-            for row in rows
-        ]
-        with manager.reserve_batch(
-            (table, len(row.tokens)) for table, row in zip(tables, rows)
-        ) as staged:
-            results = []
-            for row, original, working in zip(rows, tables, staged):
-                table = original if original is not None else working
-                state = SimpleNamespace(block_table=table)
-                if row.sample:
-                    token = self._sample_next_token(row.tokens, working)
-                    done = is_eos_token(token, self.eos_token_id)
-                else:
-                    token, done = None, False
-                results.append((token, state, done))
-            return results
+    def execute_batch(self, rows, *, prefill_backend="packed", finished_req_ids=()):
+        self.clear_prev_sampled(tuple(finished_req_ids))
+        results = []
+        for row in rows:
+            table = row.block_table
+            assert table is not None
+            state = row.state if row.state is not None else ScheduledKVState(table)
+            if row.sample:
+                token = self._sample_next_token(row.tokens, table)
+                done = is_eos_token(token, self.eos_token_id)
+            else:
+                token, done = None, False
+            results.append((token, state, done))
+        return results
 
-    def execute_batch_async(self, rows, *, prefill_backend="packed"):
+    def execute_batch_async(self, rows, *, prefill_backend="packed", finished_req_ids=()):
         self._launch_seq += 1
         seq = self._launch_seq
         self.events.append(("launch", seq))
         self.launched_rows.append(list(rows))
+        self.clear_prev_sampled(tuple(finished_req_ids))
 
         prev_tokens = self._prev_sampled_map()
         resolved = []
@@ -109,7 +103,9 @@ class _AsyncBlockBackend(FakeBackend):
                 )
             else:
                 resolved.append(row)
-        outputs = self.execute_batch(resolved, prefill_backend=prefill_backend)
+        outputs = self.execute_batch(
+            resolved, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
+        )
         for row, (token, _, _) in zip(rows, outputs):
             if row.request_id and token is not None:
                 prev_tokens[row.request_id] = token
@@ -130,7 +126,7 @@ class _SyncOnlyBackend:
     def decode(self, tokens: Sequence[int]) -> str:
         return bytes(tokens).decode("utf-8", errors="replace")
 
-    def execute_batch(self, rows, *, prefill_backend="packed"):
+    def execute_batch(self, rows, *, prefill_backend="packed", finished_req_ids=()):
         return [(ord("X") if row.sample else None, 1, False) for row in rows]
 
 

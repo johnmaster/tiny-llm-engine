@@ -17,8 +17,12 @@ try:
 except ImportError as exc:
     raise SkipTest(f"Qwen3 tests require Transformers with Qwen3 support: {exc}") from exc
 
-from tinyllm.kv_cache import KVBatchCapacityError, PrefixMatch
-from tinyllm.model_executor.interfaces import ScheduledRequestInput, BackendBatchOutOfMemory
+from tinyllm.kv_cache import KVCacheOutOfBlocks
+from tinyllm.model_executor.interfaces import (
+    BackendBatchOutOfMemory,
+    ScheduledKVState,
+    ScheduledRequestInput,
+)
 from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 from tinyllm.model_executor.safetensors_checkpoint import SafetensorsCheckpoint
 from tinyllm.model_executor.models.qwen3 import Qwen3ForCausalLM, load_qwen3
@@ -126,15 +130,44 @@ class Qwen3CheckpointTest(TestCase):
         finally:
             engine_model.config._attn_implementation = "sdpa"
 
-        prefill = backend.prefill_chunk(
-            [[2, 3, 4, 5], [6, 7, 8]], [None, None], [None, None], [True, True],
-        )
+        rows = [
+            self._alloc_row(backend, [2, 3, 4, 5], sample=True, decode=False, request_id="r0"),
+            self._alloc_row(backend, [6, 7, 8], sample=True, decode=False, request_id="r1"),
+        ]
+        prefill = backend.execute_batch(rows, prefill_backend="hf")
         try:
-            self.assertEqual([token for token, _ in prefill],
+            self.assertEqual([token for token, _, _ in prefill],
                              expected.logits[[0, 1], [3, 2]].argmax(dim=-1).tolist())
         finally:
-            for _, state in prefill:
+            for _, state, _ in prefill:
                 backend.release_state(state)
+
+    def _alloc_row(
+        self,
+        backend: TorchCausalLMBackend,
+        tokens: list[int],
+        state: ScheduledKVState | None = None,
+        *,
+        sample: bool = True,
+        decode: bool = False,
+        request_id: str = "",
+    ) -> ScheduledRequestInput:
+        existing = state.block_table if state is not None else None
+        old_len = existing.token_count if existing is not None else 0
+        table, appended, cow = backend.kv_cache.manager.allocate_slots(existing, len(tokens))
+        kv_state = state if state is not None else ScheduledKVState(table)
+        return ScheduledRequestInput(
+            tokens,
+            kv_state,
+            None,
+            sample=sample,
+            decode=decode,
+            request_id=request_id,
+            block_table=table,
+            new_block_ids=tuple(table.block_ids if (existing is None or cow) else appended),
+            old_token_count=old_len,
+            resumed_from_preemption=cow,
+        )
 
     def test_dense_prefill_reuses_pages_created_in_inference_mode(self):
         self.reference_model().save_pretrained(self.path)
@@ -143,7 +176,8 @@ class Qwen3CheckpointTest(TestCase):
             for layer_idx in range(backend.kv_cache.num_layers):
                 backend.kv_cache.layer_pages(layer_idx, required_blocks=1)
 
-        [(_, state)] = backend.prefill_chunk([[2, 3]], [None], [None], [True])
+        row = self._alloc_row(backend, [2, 3], sample=True, decode=False, request_id="r0")
+        [(_, state, _)] = backend.execute_batch([row], prefill_backend="hf")
         backend.release_state(state)
 
     @torch.inference_mode()
@@ -152,12 +186,19 @@ class Qwen3CheckpointTest(TestCase):
         reference.save_pretrained(self.path)
         backend = self.load_backend()
         short = [2, 3, 4]
-        [(sampled, short_state)] = backend.prefill_chunk([short], [None], [None], [True])
+        [(sampled, short_state, _)] = backend.execute_batch(
+            [self._alloc_row(backend, short, sample=True, decode=False, request_id="short")],
+            prefill_backend="hf",
+        )
         self.addCleanup(backend.release_state, short_state)
 
         rows = [
-            ScheduledRequestInput([sampled], short_state, None, sample=True, decode=True),
-            ScheduledRequestInput([6, 7, 8], None, None, sample=False, decode=False),
+            self._alloc_row(
+                backend, [sampled], short_state, sample=True, decode=True, request_id="short"
+            ),
+            self._alloc_row(
+                backend, [6, 7, 8], None, sample=False, decode=False, request_id="long"
+            ),
         ]
         with patch.object(backend.model, "forward", wraps=backend.model.forward) as forward:
             [(short_token, _, _), (partial_token, long_state, _)] = backend.execute_batch(rows)
@@ -173,7 +214,9 @@ class Qwen3CheckpointTest(TestCase):
         self.assertEqual(short_state.token_count, 4)
 
         [(long_token, _, _)] = backend.execute_batch([
-            ScheduledRequestInput([9, 10], long_state, None, sample=True, decode=False),
+            self._alloc_row(
+                backend, [9, 10], long_state, sample=True, decode=False, request_id="long"
+            ),
         ])
         expected = reference(torch.tensor([[6, 7, 8, 9, 10]])).logits[0, -1].argmax().item()
         self.assertEqual(long_token, expected)
@@ -184,8 +227,8 @@ class Qwen3CheckpointTest(TestCase):
         self.reference_model().save_pretrained(self.path)
         backend = self.load_backend()
         rows = [
-            ScheduledRequestInput([2, 3, 4], None, None, sample=False, decode=False),
-            ScheduledRequestInput([5], None, None, sample=False, decode=False),
+            self._alloc_row(backend, [2, 3, 4], sample=False, decode=False, request_id="r0"),
+            self._alloc_row(backend, [5], sample=False, decode=False, request_id="r1"),
         ]
         with patch.object(backend.model.lm_head, "forward", wraps=backend.model.lm_head.forward) as head:
             results = backend.execute_batch(rows)
@@ -202,12 +245,24 @@ class Qwen3CheckpointTest(TestCase):
         backend = self.load_backend()
         self.assertEqual(backend.eos_token_id, [1, 3])
 
-        prefilled = backend.prefill_chunk([[2], [2]], [None, None], [None, None], [True, True])
-        states = [state for _, state in prefilled]
+        prefilled = backend.execute_batch(
+            [
+                self._alloc_row(backend, [2], sample=True, decode=False, request_id="r0"),
+                self._alloc_row(backend, [2], sample=True, decode=False, request_id="r1"),
+            ],
+            prefill_backend="hf",
+        )
+        states = [state for _, state, _ in prefilled]
         for state in states:
             self.addCleanup(backend.release_state, state)
-        with patch.object(backend, "_decode_step_paged", return_value=[3, 4]):
-            decoded = backend.decode_step([2, 2], states)
+        decode_rows = [
+            self._alloc_row(backend, [2], states[0], sample=True, decode=True, request_id="r0"),
+            self._alloc_row(backend, [2], states[1], sample=True, decode=True, request_id="r1"),
+        ]
+        with patch.object(
+            backend, "_decode_step_paged_tensor", return_value=torch.tensor([3, 4])
+        ):
+            decoded = backend.execute_batch(decode_rows, prefill_backend="hf")
         self.assertEqual([(token, done) for token, _, done in decoded], [(3, True), (4, False)])
 
     def test_cuda_graph_request_on_cpu_uses_the_eager_backend(self):
@@ -227,30 +282,31 @@ class Qwen3CheckpointTest(TestCase):
         tables = [store.allocate(position) for position in positions]
         for table in tables:
             self.addCleanup(store.release, table)
-        with store.manager.reserve_batch([(table, 1) for table in tables]) as working:
-            snapshot = store.manager.snapshot()
-            with patch.object(graph, "_capture", side_effect=torch.OutOfMemoryError("capture")) as capture:
-                with self.assertLogs(graph.__module__, level="WARNING"):
-                    self.assertIsNone(graph.run([2], working[:1], [1]))
+            store.manager.allocate_slots(table, 1)
+        working = tables
+        snapshot = store.manager.snapshot()
+        with patch.object(graph, "_capture", side_effect=torch.OutOfMemoryError("capture")) as capture:
+            with self.assertLogs(graph.__module__, level="WARNING"):
                 self.assertIsNone(graph.run([2], working[:1], [1]))
-                capture.assert_called_once()
-            with patch.object(graph, "_capture") as capture, patch.object(graph, "_stage_inputs"):
-                capture.return_value.output = torch.tensor([7, 8, 9, 99])
-                self.assertEqual(graph.run([2, 3, 4, 5], working, positions), [7, 8, 9, 99])
-                self.assertEqual(graph.run([2, 3, 4], working[:3], positions[:3]), [7, 8, 9])
-                self.assertEqual(capture.call_count, 1)
-                self.assertEqual(capture.call_args.args[0], 4)
-                self.assertEqual(graph.replays, 2)
-                self.assertEqual(store.manager.snapshot(), snapshot)
-            token_data, page_data = graph._pack_inputs(4, [2, 3, 4], working[:3], positions[:3])
-            self.assertEqual(token_data, [
-                [2, 3, 4, 0], [1, 4, 1, 0],
-                [working[0].block_ids[0] * 4 + 1, working[1].block_ids[1] * 4,
-                 working[2].block_ids[0] * 4 + 1, -1],
-            ])
-            self.assertEqual(page_data[:4], [2, 5, 2, 0])
-            self.assertEqual(page_data[8:12], working[1].block_ids + [0, 0])
-            self.assertEqual(page_data[-4:], [0, 0, 0, 0])
+            self.assertIsNone(graph.run([2], working[:1], [1]))
+            capture.assert_called_once()
+        with patch.object(graph, "_capture") as capture, patch.object(graph, "_stage_inputs"):
+            capture.return_value.output = torch.tensor([7, 8, 9, 99])
+            self.assertEqual(graph.run([2, 3, 4, 5], working, positions), [7, 8, 9, 99])
+            self.assertEqual(graph.run([2, 3, 4], working[:3], positions[:3]), [7, 8, 9])
+            self.assertEqual(capture.call_count, 1)
+            self.assertEqual(capture.call_args.args[0], 4)
+            self.assertEqual(graph.replays, 2)
+            self.assertEqual(store.manager.snapshot(), snapshot)
+        token_data, page_data = graph._pack_inputs(4, [2, 3, 4], working[:3], positions[:3])
+        self.assertEqual(token_data, [
+            [2, 3, 4, 0], [1, 4, 1, 0],
+            [working[0].block_ids[0] * 4 + 1, working[1].block_ids[1] * 4,
+             working[2].block_ids[0] * 4 + 1, -1],
+        ])
+        self.assertEqual(page_data[:4], [2, 5, 2, 0])
+        self.assertEqual(page_data[8:12], working[1].block_ids + [0, 0])
+        self.assertEqual(page_data[-4:], [0, 0, 0, 0])
 
     @skipUnless(torch.cuda.is_available(), "requires a CUDA GPU")
     def test_cuda_graph_decode_matches_eager_across_page_boundaries(self):
@@ -269,9 +325,25 @@ class Qwen3CheckpointTest(TestCase):
         self.assertIsNotNone(graph)
         store = backend.kv_cache
         prompts = [[2, 3, 4], [6, 7, 8, 9], [11, 12], [13, 14, 15, 16, 17]]
-        graph_states, eager_states = [
-            [state for _, state in backend.prefill_chunk(prompts, [None] * 4, [None] * 4, [True] * 4)]
-            for _ in range(2)
+        graph_states = [
+            state
+            for _, state, _ in backend.execute_batch(
+                [
+                    self._alloc_row(backend, p, sample=True, decode=False, request_id=f"g{i}")
+                    for i, p in enumerate(prompts)
+                ],
+                prefill_backend="hf",
+            )
+        ]
+        eager_states = [
+            state
+            for _, state, _ in backend.execute_batch(
+                [
+                    self._alloc_row(backend, p, sample=True, decode=False, request_id=f"e{i}")
+                    for i, p in enumerate(prompts)
+                ],
+                prefill_backend="hf",
+            )
         ]
         for state in graph_states + eager_states:
             self.addCleanup(backend.release_state, state)
@@ -282,9 +354,21 @@ class Qwen3CheckpointTest(TestCase):
         for step, rows in enumerate(batches):
             with self.subTest(step=step, rows=rows):
                 tokens = [5 + step + row for row in rows]
-                actual = backend.decode_step(tokens, [graph_states[row] for row in rows])
+                g_rows = [
+                    self._alloc_row(
+                        backend, [tok], graph_states[row], sample=True, decode=True, request_id=f"g{row}"
+                    )
+                    for tok, row in zip(tokens, rows)
+                ]
+                e_rows = [
+                    self._alloc_row(
+                        backend, [tok], eager_states[row], sample=True, decode=True, request_id=f"e{row}"
+                    )
+                    for tok, row in zip(tokens, rows)
+                ]
+                actual = backend.execute_batch(g_rows)
                 with patch.object(backend, "_decode_graph", None):
-                    expected = backend.decode_step(tokens, [eager_states[row] for row in rows])
+                    expected = backend.execute_batch(e_rows)
                 self.assertEqual(
                     [(token, done) for token, _, done in actual],
                     [(token, done) for token, _, done in expected],
@@ -302,40 +386,45 @@ class Qwen3CheckpointTest(TestCase):
         torch.testing.assert_close(store.gather_layer(shared, 0), shared_prefix, rtol=0, atol=0)
         self.assertIn("CUDA Graph replays: 7", backend.attention_summary())
 
-    def test_decode_checks_all_rows_before_extending_any_table(self):
+    def test_allocate_slots_out_of_blocks_leaves_table_intact(self):
         self.reference_model().save_pretrained(self.path)
         backend = self.load_backend()
-        outputs = backend.prefill_chunk(
-            [[2, 3, 4, 5], [6, 7, 8, 9]], [None, None], [None, None], [True, True],
+        outputs = backend.execute_batch(
+            [
+                self._alloc_row(backend, [2, 3, 4, 5], sample=True, decode=False, request_id="r0"),
+                self._alloc_row(backend, [6, 7, 8, 9], sample=True, decode=False, request_id="r1"),
+            ],
+            prefill_backend="hf",
         )
-        tokens, states = zip(*outputs)
+        states = [state for _, state, _ in outputs]
         store = backend.kv_cache
         for state in states:
             self.addCleanup(backend.release_state, state)
-        held = store.allocate((store.manager.free_blocks - 1) * store.block_size)
+        held = store.allocate(store.manager.free_blocks * store.block_size)
         self.addCleanup(store.release, held)
 
-        for paged in (True, False):
-            with self.subTest(paged=paged), patch.object(backend, "_paged_decode_enabled", paged):
-                with patch.object(backend.model, "forward") as forward:
-                    with self.assertRaises(KVBatchCapacityError):
-                        backend.decode_step(tokens, states)
-                    forward.assert_not_called()
-                self.assertEqual([state.token_count for state in states], [4, 4])
-                self.assertEqual(store.manager.free_blocks, 1)
+        with self.assertRaises(KVCacheOutOfBlocks):
+            store.manager.allocate_slots(states[0].block_table, 1)
+        self.assertEqual([state.token_count for state in states], [4, 4])
+        self.assertEqual(store.manager.free_blocks, 0)
 
-    def test_paged_prefill_failure_preserves_prefix_and_existing_state(self):
+    def test_paged_prefill_failure_preserves_existing_state_after_rollback(self):
         self.reference_model().save_pretrained(self.path)
         backend = self.load_backend()
-        outputs = backend.prefill_chunk(
-            [[2, 3, 4, 5], [6, 7, 8]], [None, None], [None, None], [False, False],
+        outputs = backend.execute_batch(
+            [
+                self._alloc_row(backend, [2, 3, 4, 5], sample=False, decode=False, request_id="p0"),
+                self._alloc_row(backend, [6, 7, 8], sample=False, decode=False, request_id="p1"),
+            ],
+            prefill_backend="hf",
         )
         prefix_state, state = [item[1] for item in outputs]
         self.addCleanup(backend.release_state, prefix_state)
         self.addCleanup(backend.release_state, state)
         store = backend.kv_cache
-        match = PrefixMatch(4, store.manager.fork(prefix_state.block_table))
-        self.addCleanup(store.release, match.block_table)
+        forked = store.manager.fork(prefix_state.block_table)
+        forked_state = ScheduledKVState(forked)
+        self.addCleanup(backend.release_state, forked_state)
         snapshot = store.manager.snapshot()
         preserved = tuple(tensor.clone() for tensor in store.gather_layer(state.block_table, 0))
         kernel = "tinyllm.model_executor.torch_backend.paged_forward.paged_prefill_attention"
@@ -344,20 +433,35 @@ class Qwen3CheckpointTest(TestCase):
             (torch.OutOfMemoryError("forward failed"), BackendBatchOutOfMemory),
         ):
             with self.subTest(error=type(error)), patch(kernel, side_effect=error):
+                t0, a0, _ = store.manager.allocate_slots(forked, 1)
+                t1, a1, _ = store.manager.allocate_slots(state.block_table, 1)
+                rows = [
+                    ScheduledRequestInput(
+                        [9], forked_state, None, sample=True, decode=False,
+                        request_id="f0", block_table=t0, new_block_ids=tuple(a0), old_token_count=4,
+                    ),
+                    ScheduledRequestInput(
+                        [10], state, None, sample=True, decode=False,
+                        request_id="p1", block_table=t1, new_block_ids=tuple(a1), old_token_count=3,
+                    ),
+                ]
                 with self.assertRaisesRegex(expected, "forward failed"):
-                    backend.prefill_chunk(
-                        [[9], [10]], [None, state], [match, None], [True, True],
-                        prefill_backend="triton_paged",
-                    )
+                    backend.execute_batch(rows, prefill_backend="triton_paged")
+                store.manager.rollback_slots(t0, 4, a0, created_table=False)
+                store.manager.rollback_slots(t1, 3, a1, created_table=False)
                 self.assertEqual(store.manager.snapshot(), snapshot)
-                self.assertEqual(match.block_table.token_count, 4)
-                self.assertFalse(match.block_table.released)
+                self.assertEqual(forked.token_count, 4)
+                self.assertFalse(forked.released)
                 self.assertEqual(state.token_count, 3)
                 self.assertIsNone(backend._paged_context)
                 torch.testing.assert_close(store.gather_layer(state.block_table, 0), preserved)
 
-        outputs = backend.prefill_chunk([[9], [10]], [None, state], [match, None], [True, True])
-        self.assertEqual([result.token_count for _, result in outputs], [5, 4])
+        rows = [
+            self._alloc_row(backend, [9], forked_state, sample=True, decode=False, request_id="f0"),
+            self._alloc_row(backend, [10], state, sample=True, decode=False, request_id="p1"),
+        ]
+        outputs = backend.execute_batch(rows, prefill_backend="hf")
+        self.assertEqual([result.token_count for _, result, _ in outputs], [5, 4])
 
     @torch.inference_mode()
     def test_single_file_checkpoint_restores_tied_embeddings_and_auto_dtype(self):

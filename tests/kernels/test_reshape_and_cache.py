@@ -22,19 +22,21 @@ class ReshapeAndCacheTest(TestCase):
         fork = store.manager.fork(original)
         second = store.allocate(1)
 
-        with store.manager.reserve_batch([(fork, 3), (second, 1)]) as staged:
-            slots = store.device_append_slots(staged, [3, 1], [3, 1])
-            pages, _ = store.device_page_table(staged)
-            copied_tail, next_page = pages[0].tolist()
-            self.assertNotEqual(copied_tail, original.block_ids[0])
-            self.assertEqual(
-                slots.tolist(),
-                [[copied_tail * 4 + 3, next_page * 4, next_page * 4 + 1],
-                 [pages[1, 0].item() * 4 + 1, -1, -1]],
-            )
-            keys, values = store.layer_pages(0, required_blocks=1)
-            torch.testing.assert_close(keys[copied_tail, :3], prefix)
-            torch.testing.assert_close(values[copied_tail, :3], -prefix)
+        store.manager.allocate_slots(fork, 3)
+        store.manager.allocate_slots(second, 1)
+        staged = [fork, second]
+        slots = store.device_append_slots(staged, [3, 1], [3, 1])
+        pages, _ = store.device_page_table(staged)
+        copied_tail, next_page = pages[0].tolist()
+        self.assertNotEqual(copied_tail, original.block_ids[0])
+        self.assertEqual(
+            slots.tolist(),
+            [[copied_tail * 4 + 3, next_page * 4, next_page * 4 + 1],
+             [pages[1, 0].item() * 4 + 1, -1, -1]],
+        )
+        keys, values = store.layer_pages(0, required_blocks=1)
+        torch.testing.assert_close(keys[copied_tail, :3], prefix)
+        torch.testing.assert_close(values[copied_tail, :3], -prefix)
         for table in (original, fork, second):
             store.release(table)
 

@@ -17,9 +17,10 @@ from tinyllm.scheduler import Scheduler
 
 class _BlockBackend(FakeBackend):
     def __init__(self, num_blocks):
+        super().__init__()
         self.kv_cache = SimpleNamespace(manager=PagedKVCacheManager(num_blocks, block_size=4))
 
-    def execute_batch(self, rows, *, prefill_backend="hf"):
+    def execute_batch(self, rows, *, prefill_backend="hf", finished_req_ids=()):
         if any(row.decode for row in rows) and not all(row.decode for row in rows):
             results = self.prefill_chunk(
                 [row.tokens for row in rows], [row.state for row in rows],
@@ -27,23 +28,18 @@ class _BlockBackend(FakeBackend):
                 prefill_backend=prefill_backend,
             )
             return [(token, state, False) for token, state in results]
-        return super().execute_batch(rows, prefill_backend=prefill_backend)
+        return super().execute_batch(
+            rows, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
+        )
 
     def prefill_chunk(self, token_chunks, states, prefix_matches, final_chunks, *, prefill_backend="hf"):
-        manager = self.kv_cache.manager
-        tables = [
-            state.block_table if state is not None else getattr(match, "block_table", None)
-            for state, match in zip(states, prefix_matches)
+        return [
+            (1 if final else None, state)
+            for state, final in zip(states, final_chunks)
         ]
-        with manager.reserve_batch((table, len(chunk)) for table, chunk in zip(tables, token_chunks)) as staged:
-            return [
-                (1 if final else None, SimpleNamespace(block_table=original if original is not None else table))
-                for original, table, final in zip(tables, staged, final_chunks)
-            ]
 
     def decode_step(self, tokens, states):
-        with self.kv_cache.manager.reserve_batch((state.block_table, 1) for state in states):
-            return [(1, state, False) for state in states]
+        return [(1, state, False) for state in states]
 
     def release_state(self, state):
         self.kv_cache.manager.release(state.block_table)
@@ -821,9 +817,13 @@ class SchedulerAdmissionTest(TestCase):
 
         with patch.object(backend, "prefill_chunk", wraps=original) as prefill:
             scheduler.step()
-        prefill.assert_called_once_with(
-            [list(b"abcd")], [None], [PrefixMatch(0, None)], [True], prefill_backend="packed",
-        )
+        prefill.assert_called_once()
+        chunks, states, matches, finals = prefill.call_args.args
+        self.assertEqual(chunks, [list(b"abcd")])
+        self.assertEqual(matches, [None])
+        self.assertEqual(finals, [True])
+        self.assertEqual(prefill.call_args.kwargs, {"prefill_backend": "packed"})
+        self.assertEqual(states[0].block_table.token_count, 4)
         self.assertEqual(request.status, "finished")
 
     def test_fatal_mixed_batch_stops_backend_and_wakes_waiting_requests(self):

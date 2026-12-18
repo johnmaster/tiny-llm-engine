@@ -1,7 +1,7 @@
 from unittest import TestCase
 from unittest.mock import patch
 
-from tinyllm.kv_cache import ExactPrefixCache, KVBatchCapacityError, PagedKVCacheManager
+from tinyllm.kv_cache import ExactPrefixCache, KVCacheOutOfBlocks, PagedKVCacheManager
 
 
 class PrefixCacheTest(TestCase):
@@ -79,9 +79,8 @@ class PrefixCacheTest(TestCase):
         manager.release(cached)
         active = manager.allocate(1)
 
-        with self.assertRaises(KVBatchCapacityError):
-            with manager.reserve_batch([(active, 2)]):
-                self.fail("the batch cannot fit in the block pool")
+        with self.assertRaises(KVCacheOutOfBlocks):
+            manager.allocate_slots(active, 2)
 
         self.assertEqual(cache.lookup_blocks([1, 2]), cached.block_ids)
         self.assertEqual(manager.free_blocks, 1)

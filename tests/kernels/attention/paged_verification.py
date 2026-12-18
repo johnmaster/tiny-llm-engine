@@ -6,6 +6,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Sequence
 
 from tinyllm.kv_cache import BlockTable
+from tinyllm.model_executor.interfaces import ScheduledKVState, ScheduledRequestInput
 from tinyllm.model_executor.torch_backend.paged_forward import prepare_paged_batch
 
 if TYPE_CHECKING:
@@ -104,19 +105,36 @@ def compare_paged_prefill(
             chunk_logits: list[Any] = []
             chunk_attention_capture: dict[str, Any] = {}
             backend._attention_output_capture = chunk_attention_capture
+            batch_rows: list[ScheduledRequestInput] = []
+            for index, chunk, final in zip(rows, chunks, final_chunks):
+                existing = states[index].block_table if states[index] is not None else None
+                old_len = existing.token_count if existing is not None else 0
+                table, appended, _ = backend.kv_cache.manager.allocate_slots(existing, len(chunk))
+                state = ScheduledKVState(table)
+                states[index] = state
+                batch_rows.append(
+                    ScheduledRequestInput(
+                        chunk,
+                        state,
+                        None,
+                        sample=final,
+                        decode=False,
+                        request_id=f"verify-{index}",
+                        block_table=table,
+                        new_block_ids=tuple(table.block_ids if existing is None else appended),
+                        old_token_count=old_len,
+                    )
+                )
             try:
-                outputs = backend.prefill_chunk(
-                    chunks,
-                    [states[index] for index in rows],
-                    [None] * len(rows),
-                    final_chunks,
+                outputs = backend._prefill_chunk_async(
+                    batch_rows,
                     prefill_backend="triton_paged",
                     attention_observer=partial(
                         _check_paged_prefill, backend, checks=kernel_checks, step=chunk_index,
                         atol=kernel_atol, rtol=kernel_rtol,
                     ),
                     logits_capture=chunk_logits,
-                )
+                ).get_output()
             finally:
                 backend._attention_output_capture = None
             for layer_idx, (name, _) in enumerate(backend._attention_modules):
@@ -131,7 +149,7 @@ def compare_paged_prefill(
                             layer_output[local_row, len(chunk) - 1].float().cpu()
                         )
             del chunk_attention_capture
-            for index, chunk, final, (token, state), row_logits in zip(
+            for index, chunk, final, (token, state, _), row_logits in zip(
                 rows, chunks, final_chunks, outputs, chunk_logits
             ):
                 states[index] = state

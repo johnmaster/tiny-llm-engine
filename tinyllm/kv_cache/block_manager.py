@@ -8,9 +8,7 @@ must be copied before writing (copy-on-write).
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
 from itertools import islice
 from threading import RLock
 
@@ -27,14 +25,6 @@ class KVBatchCapacityError(KVCacheOutOfBlocks):
     def __init__(self, message: str, *, required_blocks: int | None = None) -> None:
         super().__init__(message)
         self.required_blocks = required_blocks
-
-
-@dataclass
-class _AppendReservation:
-    original: BlockTable | None
-    working: BlockTable
-    extra_blocks: int
-    shared_tail: tuple[BlockId, int] | None
 
 
 class PagedKVCacheManager:
@@ -309,73 +299,6 @@ class PagedKVCacheManager:
                 self._validate_table(table)
             extra, shared_tail = self._append_requirements(table, count)
             return extra + int(shared_tail is not None)
-
-    @contextmanager
-    def reserve_batch(
-        self,
-        rows: Iterable[tuple[BlockTable | None, int]],
-    ) -> Iterator[list[BlockTable]]:
-        """Stage append-only writes, committing the input tables on success.
-
-        The caller owns the input tables exclusively for the operation. Staged
-        tables borrow their existing pages and may write only the new suffix.
-        """
-        rows = tuple(rows)
-        with self._lock:
-            seen_tables: set[int] = set()
-            reservations: list[_AppendReservation] = []
-            required_blocks = 0
-            for table, count in rows:
-                if count <= 0:
-                    raise ValueError("batch rows must append at least one token")
-                blocks: list[BlockId] = []
-                old_count = 0
-                if table is not None:
-                    self._validate_table(table)
-                    if id(table) in seen_tables:
-                        raise ValueError("a block table cannot appear twice in a KV batch")
-                    seen_tables.add(id(table))
-                    blocks = list(table.block_ids)
-                    old_count = table.token_count
-                extra, shared_tail = self._append_requirements(table, count)
-                working = BlockTable(blocks, old_count + count, self._owner)
-                reservations.append(_AppendReservation(table, working, extra, shared_tail))
-                required_blocks += extra + int(shared_tail is not None)
-            try:
-                reserved = self._take_blocks(required_blocks)
-            except KVCacheOutOfBlocks as exc:
-                raise KVBatchCapacityError(str(exc), required_blocks=required_blocks) from exc
-
-        try:
-            available = iter(reserved)
-            for row in reservations:
-                tail = row.shared_tail
-                if tail is not None:
-                    source, valid_tokens = tail
-                    if self._copy_block is None:
-                        raise RuntimeError("copy-on-write needs a copy_block callback")
-                    destination = next(available)
-                    self._copy_block(source, destination, valid_tokens)
-                    row.working.block_ids[-1] = destination
-                row.working.block_ids.extend(next(available) for _ in range(row.extra_blocks))
-            yield [row.working for row in reservations]
-        except BaseException:
-            with self._lock:
-                self._return_unpublished(reserved)
-                for row in reservations:
-                    row.working._released = True
-            raise
-        else:
-            with self._lock:
-                for row in reservations:
-                    original = row.original
-                    if original is None:
-                        continue
-                    original.block_ids[:] = row.working.block_ids
-                    original.token_count = row.working.token_count
-                    row.working._released = True
-                    if row.shared_tail is not None:
-                        self.release_block(row.shared_tail[0])
 
     def validate_table(self, table: BlockTable) -> None:
         with self._lock:
