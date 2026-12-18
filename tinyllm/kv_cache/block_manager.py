@@ -19,14 +19,6 @@ class KVCacheOutOfBlocks(RuntimeError):
     """Raised when the configured physical block pool is exhausted."""
 
 
-class KVBatchCapacityError(KVCacheOutOfBlocks):
-    """A batch could not reserve its pages and left its input tables intact."""
-
-    def __init__(self, message: str, *, required_blocks: int | None = None) -> None:
-        super().__init__(message)
-        self.required_blocks = required_blocks
-
-
 class PagedKVCacheManager:
     """Manage fixed-size physical pages and per-sequence block tables.
 

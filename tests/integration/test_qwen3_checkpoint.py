@@ -140,7 +140,7 @@ class Qwen3CheckpointTest(TestCase):
                              expected.logits[[0, 1], [3, 2]].argmax(dim=-1).tolist())
         finally:
             for _, state, _ in prefill:
-                backend.release_state(state)
+                backend.kv_cache.release(state.block_table)
 
     def _alloc_row(
         self,
@@ -159,7 +159,6 @@ class Qwen3CheckpointTest(TestCase):
         return ScheduledRequestInput(
             tokens,
             kv_state,
-            None,
             sample=sample,
             decode=decode,
             request_id=request_id,
@@ -178,7 +177,7 @@ class Qwen3CheckpointTest(TestCase):
 
         row = self._alloc_row(backend, [2, 3], sample=True, decode=False, request_id="r0")
         [(_, state, _)] = backend.execute_batch([row], prefill_backend="hf")
-        backend.release_state(state)
+        backend.kv_cache.release(state.block_table)
 
     @torch.inference_mode()
     def test_packed_mixed_batch_matches_separate_execution(self):
@@ -190,7 +189,7 @@ class Qwen3CheckpointTest(TestCase):
             [self._alloc_row(backend, short, sample=True, decode=False, request_id="short")],
             prefill_backend="hf",
         )
-        self.addCleanup(backend.release_state, short_state)
+        self.addCleanup(backend.kv_cache.release, short_state.block_table)
 
         rows = [
             self._alloc_row(
@@ -207,7 +206,7 @@ class Qwen3CheckpointTest(TestCase):
             self.assertEqual(inputs["input_ids"].tolist(), [sampled, 6, 7, 8])
             self.assertEqual(inputs["position_ids"].tolist(), [3, 0, 1, 2])
             self.assertEqual(inputs["logits_indices"].tolist(), [0])
-        self.addCleanup(backend.release_state, long_state)
+        self.addCleanup(backend.kv_cache.release, long_state.block_table)
         self.assertIsNone(partial_token)
         expected = reference(torch.tensor([[*short, sampled]])).logits[0, -1].argmax().item()
         self.assertEqual(short_token, expected)
@@ -233,7 +232,7 @@ class Qwen3CheckpointTest(TestCase):
         with patch.object(backend.model.lm_head, "forward", wraps=backend.model.lm_head.forward) as head:
             results = backend.execute_batch(rows)
         for _, state, _ in results:
-            self.addCleanup(backend.release_state, state)
+            self.addCleanup(backend.kv_cache.release, state.block_table)
         self.assertEqual([token for token, _, _ in results], [None, None])
         self.assertEqual([state.token_count for _, state, _ in results], [3, 1])
         self.assertEqual(head.call_args.args[0].size(0), 0)
@@ -254,7 +253,7 @@ class Qwen3CheckpointTest(TestCase):
         )
         states = [state for _, state, _ in prefilled]
         for state in states:
-            self.addCleanup(backend.release_state, state)
+            self.addCleanup(backend.kv_cache.release, state.block_table)
         decode_rows = [
             self._alloc_row(backend, [2], states[0], sample=True, decode=True, request_id="r0"),
             self._alloc_row(backend, [2], states[1], sample=True, decode=True, request_id="r1"),
@@ -346,7 +345,7 @@ class Qwen3CheckpointTest(TestCase):
             )
         ]
         for state in graph_states + eager_states:
-            self.addCleanup(backend.release_state, state)
+            self.addCleanup(backend.kv_cache.release, state.block_table)
         shared = store.manager.fork(graph_states[0].block_table)
         self.addCleanup(store.release, shared)
         shared_prefix = store.gather_layer(shared, 0)
@@ -399,7 +398,7 @@ class Qwen3CheckpointTest(TestCase):
         states = [state for _, state, _ in outputs]
         store = backend.kv_cache
         for state in states:
-            self.addCleanup(backend.release_state, state)
+            self.addCleanup(backend.kv_cache.release, state.block_table)
         held = store.allocate(store.manager.free_blocks * store.block_size)
         self.addCleanup(store.release, held)
 
@@ -419,12 +418,12 @@ class Qwen3CheckpointTest(TestCase):
             prefill_backend="hf",
         )
         prefix_state, state = [item[1] for item in outputs]
-        self.addCleanup(backend.release_state, prefix_state)
-        self.addCleanup(backend.release_state, state)
+        self.addCleanup(backend.kv_cache.release, prefix_state.block_table)
+        self.addCleanup(backend.kv_cache.release, state.block_table)
         store = backend.kv_cache
         forked = store.manager.fork(prefix_state.block_table)
         forked_state = ScheduledKVState(forked)
-        self.addCleanup(backend.release_state, forked_state)
+        self.addCleanup(backend.kv_cache.release, forked_state.block_table)
         snapshot = store.manager.snapshot()
         preserved = tuple(tensor.clone() for tensor in store.gather_layer(state.block_table, 0))
         kernel = "tinyllm.model_executor.torch_backend.paged_forward.paged_prefill_attention"
@@ -437,11 +436,11 @@ class Qwen3CheckpointTest(TestCase):
                 t1, a1, _ = store.manager.allocate_slots(state.block_table, 1)
                 rows = [
                     ScheduledRequestInput(
-                        [9], forked_state, None, sample=True, decode=False,
+                        [9], forked_state, sample=True, decode=False,
                         request_id="f0", block_table=t0, new_block_ids=tuple(a0), old_token_count=4,
                     ),
                     ScheduledRequestInput(
-                        [10], state, None, sample=True, decode=False,
+                        [10], state, sample=True, decode=False,
                         request_id="p1", block_table=t1, new_block_ids=tuple(a1), old_token_count=3,
                     ),
                 ]

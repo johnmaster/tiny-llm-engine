@@ -402,13 +402,3 @@ def decode_step_paged_tensor(
         return decode_tokens(backend, ids, positions)
     finally:
         backend._paged_context = None
-
-
-def decode_step_paged(
-    backend: TorchCausalLMBackend,
-    tokens: Sequence[int],
-    tables: list[BlockTable],
-    old_lengths: list[int],
-) -> list[int]:
-    """Run adapter-backed decode on the batch's reserved KV pages."""
-    return decode_step_paged_tensor(backend, tokens, tables, old_lengths).tolist()

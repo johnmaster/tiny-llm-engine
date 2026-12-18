@@ -6,7 +6,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from tinyllm.config import EngineConfig
-from tinyllm.kv_cache import KVBatchCapacityError, PagedKVCacheManager, PrefixMatch
+from tinyllm.kv_cache import KVCacheOutOfBlocks, PagedKVCacheManager, PrefixMatch
 from tinyllm.kv_cache.prefix_cache import _extend_digest
 from tests.unit.fake_backend import FakeBackend
 from tinyllm.model_executor.interfaces import (
@@ -24,7 +24,7 @@ class _BlockBackend(FakeBackend):
         if any(row.decode for row in rows) and not all(row.decode for row in rows):
             results = self.prefill_chunk(
                 [row.tokens for row in rows], [row.state for row in rows],
-                [row.prefix_match for row in rows], [row.sample for row in rows],
+                [row.sample for row in rows],
                 prefill_backend=prefill_backend,
             )
             return [(token, state, False) for token, state in results]
@@ -32,7 +32,7 @@ class _BlockBackend(FakeBackend):
             rows, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
         )
 
-    def prefill_chunk(self, token_chunks, states, prefix_matches, final_chunks, *, prefill_backend="hf"):
+    def prefill_chunk(self, token_chunks, states, final_chunks, *, prefill_backend="hf"):
         return [
             (1 if final else None, state)
             for state, final in zip(states, final_chunks)
@@ -40,9 +40,6 @@ class _BlockBackend(FakeBackend):
 
     def decode_step(self, tokens, states):
         return [(1, state, False) for state in states]
-
-    def release_state(self, state):
-        self.kv_cache.manager.release(state.block_table)
 
 
 class SchedulerAdmissionTest(TestCase):
@@ -368,12 +365,24 @@ class SchedulerAdmissionTest(TestCase):
         scheduler.add_request("abcd", max_tokens=1)
         scheduler.step()
         cold = scheduler.add_request("x", max_tokens=1)
-        hit = scheduler.add_request("abcd!", max_tokens=1)
+        hit = scheduler.add_request("abcd!!", max_tokens=1)
 
-        with patch.object(backend, "prefill_chunk", side_effect=KVBatchCapacityError("out of blocks")) as prefill:
+        orig_alloc = backend.kv_cache.manager.allocate_slots
+        calls = {"n": 0}
+
+        def fail_retry_alloc(table, count):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise KVCacheOutOfBlocks("temporarily out of blocks")
+            return orig_alloc(table, count)
+
+        with (
+            patch.object(backend, "prefill_chunk", side_effect=BackendBatchOutOfMemory("oom")) as prefill,
+            patch.object(backend.kv_cache.manager, "allocate_slots", side_effect=fail_retry_alloc),
+        ):
             scheduler.step()
 
-        self.assertEqual(prefill.call_args.args[0], [[ord("!")]])
+        self.assertEqual(prefill.call_args.args[0], [list(b"!!")])
         self.assertEqual(list(scheduler._waiting), [cold, hit])
 
     def test_reuses_matched_pages_and_evicts_only_unneeded_cache_pages(self):
@@ -442,13 +451,26 @@ class SchedulerAdmissionTest(TestCase):
         first = scheduler.add_request("a", max_tokens=1)
         second = scheduler.add_request("b", max_tokens=1)
         original = backend.prefill_chunk
+        orig_alloc = backend.kv_cache.manager.allocate_slots
 
         def prefill(chunks, *args, **kwargs):
-            if chunks != [[ord("a")]]:
-                raise KVBatchCapacityError("temporarily out of blocks")
+            if len(chunks) > 1:
+                raise BackendBatchOutOfMemory("oom on combined batch")
             return original(chunks, *args, **kwargs)
 
-        with patch.object(backend, "prefill_chunk", side_effect=prefill):
+        retry_count = {"n": 0}
+
+        def alloc_slots(table, count):
+            retry_count["n"] += 1
+            # First 2 calls are initial schedule; 3rd is [first] retry; 4th is [second] retry.
+            if retry_count["n"] == 4:
+                raise KVCacheOutOfBlocks("temporarily out of blocks")
+            return orig_alloc(table, count)
+
+        with (
+            patch.object(backend, "prefill_chunk", side_effect=prefill),
+            patch.object(backend.kv_cache.manager, "allocate_slots", side_effect=alloc_slots),
+        ):
             scheduler.step()
         self.assertEqual((first.status, second.status), ("finished", "waiting"))
         scheduler.step()
@@ -545,7 +567,19 @@ class SchedulerAdmissionTest(TestCase):
         self.assertEqual(victim.output_tokens, [1])
         self.assertEqual(list(scheduler._waiting), [victim, older, newcomer])
 
-        with patch.object(backend, "execute_batch", side_effect=KVBatchCapacityError("temporarily out of blocks")):
+        orig_alloc = backend.kv_cache.manager.allocate_slots
+        alloc_calls = {"n": 0}
+
+        def fail_second_alloc(table, count):
+            alloc_calls["n"] += 1
+            if alloc_calls["n"] == 2:
+                raise KVCacheOutOfBlocks("temporarily out of blocks")
+            return orig_alloc(table, count)
+
+        with (
+            patch.object(backend, "execute_batch", side_effect=BackendBatchOutOfMemory("oom")),
+            patch.object(backend.kv_cache.manager, "allocate_slots", side_effect=fail_second_alloc),
+        ):
             scheduler.step()
         self.assertEqual(victim.status, "preempted")
         self.assertEqual(list(scheduler._waiting), [victim, older, newcomer])
@@ -558,7 +592,7 @@ class SchedulerAdmissionTest(TestCase):
         self.assertEqual(victim.output_tokens, [1, 1])
         self.assertEqual(newcomer.status, "waiting")
 
-    def test_decode_splits_batch_when_capacity_error_lacks_required_blocks(self):
+    def test_decode_oom_splits_batch_and_fails_only_failing_row(self):
         backend = _BlockBackend(num_blocks=3)
         scheduler = Scheduler(backend, EngineConfig(
             enable_prefix_caching=False, kv_admission_watermark_blocks=0,
@@ -571,7 +605,7 @@ class SchedulerAdmissionTest(TestCase):
 
         def decode(tokens, states):
             if any(state is needs_block.state for state in states):
-                raise KVBatchCapacityError("backend could not reserve KV")
+                raise BackendBatchOutOfMemory("device OOM during decode")
             return decode_step(tokens, states)
 
         with patch.object(backend, "decode_step", side_effect=decode) as run:
@@ -695,7 +729,7 @@ class SchedulerAdmissionTest(TestCase):
                 scheduler.step()
                 self.assertEqual(scheduler.stats()["replay_count"], 1)
             self.assertEqual([call.args[0] for call in prefill.call_args_list], [[list(b"efg")], [[1, 2]]])
-            self.assertEqual([call.args[3] for call in prefill.call_args_list], [[False], [True]])
+            self.assertEqual([call.args[2] for call in prefill.call_args_list], [[False], [True]])
             self.assertEqual(second.num_computed_tokens, 5)
             self.assertEqual(decode_step.call_args.args[0], [2])
         self.assertEqual(second.status, "finished")
@@ -806,10 +840,19 @@ class SchedulerAdmissionTest(TestCase):
         scheduler = Scheduler(backend, EngineConfig(prefill_chunk_size=4))
         request = scheduler.add_request("abcd", max_tokens=1)
         original = backend.prefill_chunk
-        with patch.object(backend, "prefill_chunk", side_effect=[
-            BackendBatchOutOfMemory("prefill ran out of memory"),
-            KVBatchCapacityError("temporarily out of blocks"),
-        ]):
+        orig_alloc = backend.kv_cache.manager.allocate_slots
+        alloc_calls = {"n": 0}
+
+        def fail_retry_alloc(table, count):
+            alloc_calls["n"] += 1
+            if alloc_calls["n"] == 2:
+                raise KVCacheOutOfBlocks("temporarily out of blocks")
+            return orig_alloc(table, count)
+
+        with (
+            patch.object(backend, "prefill_chunk", side_effect=BackendBatchOutOfMemory("prefill ran out of memory")),
+            patch.object(backend.kv_cache.manager, "allocate_slots", side_effect=fail_retry_alloc),
+        ):
             scheduler.step()
         self.assertEqual(request.status, "waiting")
         self.assertIsNone(request._prefill_chunk_limit)
@@ -818,9 +861,8 @@ class SchedulerAdmissionTest(TestCase):
         with patch.object(backend, "prefill_chunk", wraps=original) as prefill:
             scheduler.step()
         prefill.assert_called_once()
-        chunks, states, matches, finals = prefill.call_args.args
+        chunks, states, finals = prefill.call_args.args
         self.assertEqual(chunks, [list(b"abcd")])
-        self.assertEqual(matches, [None])
         self.assertEqual(finals, [True])
         self.assertEqual(prefill.call_args.kwargs, {"prefill_backend": "packed"})
         self.assertEqual(states[0].block_table.token_count, 4)

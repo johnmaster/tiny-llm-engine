@@ -116,7 +116,6 @@ def compare_paged_prefill(
                     ScheduledRequestInput(
                         chunk,
                         state,
-                        None,
                         sample=final,
                         decode=False,
                         request_id=f"verify-{index}",
@@ -189,8 +188,8 @@ def compare_paged_prefill(
     finally:
         backend._paged_context = None
         for state in states:
-            if state is not None:
-                backend.release_state(state)
+            if state is not None and not state.block_table.released:
+                backend.kv_cache.release(state.block_table)
 
 
 def compare_paged_decode_batch(

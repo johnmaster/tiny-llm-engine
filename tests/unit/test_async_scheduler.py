@@ -10,7 +10,7 @@ from unittest import TestCase
 from tinyllm.config import EngineConfig
 from tinyllm.core import RequestStatus
 from tinyllm.engine import LLMEngine
-from tinyllm.kv_cache import KVBatchCapacityError, PagedKVCacheManager
+from tinyllm.kv_cache import KVCacheOutOfBlocks, PagedKVCacheManager
 from tests.unit.fake_backend import FakeBackend
 from tinyllm.model_executor.interfaces import (
     PLACEHOLDER_TOKEN_ID,
@@ -110,9 +110,6 @@ class _AsyncBlockBackend(FakeBackend):
             if row.request_id and token is not None:
                 prev_tokens[row.request_id] = token
         return _DeferredOutput(outputs, on_resolve=lambda: self.events.append(("sync", seq)))
-
-    def release_state(self, state):
-        self.kv_cache.manager.release(state.block_table)
 
 
 class _SyncOnlyBackend:
@@ -428,7 +425,7 @@ class AsyncSchedulerTest(TestCase):
         self.assertEqual(bad.status, RequestStatus.FAILED)
         self.assertEqual(backend.kv_cache.manager.free_blocks, 8)
 
-    def test_capacity_error_during_async_launch_drains_and_defers_unstarted_row(self):
+    def test_oom_during_async_launch_drains_and_defers_unstarted_row(self):
         backend = _AsyncBlockBackend(num_blocks=4, block_size=4)
         engine = LLMEngine(
             backend,
@@ -446,18 +443,27 @@ class AsyncSchedulerTest(TestCase):
         second = engine._scheduler.add_request("b", max_tokens=1)
 
         original_execute = backend.execute_batch
-        fail_second = {"triggered": False}
+        orig_alloc = backend.kv_cache.manager.allocate_slots
+        fail_second = {"triggered": False, "deferred": False}
 
         def fail_once(rows, **kwargs):
             if not fail_second["triggered"] and any(list(r.tokens) == [ord("b")] for r in rows):
                 fail_second["triggered"] = True
-                raise KVBatchCapacityError("temporarily out of blocks")
+                raise BackendBatchOutOfMemory("transient device OOM")
             return original_execute(rows, **kwargs)
 
+        def fail_second_retry_alloc(table, count):
+            if fail_second["triggered"] and not fail_second["deferred"] and table is None:
+                fail_second["deferred"] = True
+                raise KVCacheOutOfBlocks("temporarily out of blocks")
+            return orig_alloc(table, count)
+
         backend.execute_batch = fail_once
+        backend.kv_cache.manager.allocate_slots = fail_second_retry_alloc
         while engine.step():
             pass
 
+        self.assertTrue(fail_second["deferred"])
         self.assertEqual((first.status, second.status), (RequestStatus.FINISHED, RequestStatus.FINISHED))
         self.assertEqual((len(first.output_tokens), len(second.output_tokens)), (2, 1))
         self.assertEqual(backend.kv_cache.manager.free_blocks, 4)

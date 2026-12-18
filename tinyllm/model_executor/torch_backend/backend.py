@@ -585,11 +585,6 @@ class TorchCausalLMBackend:
             f"{self.kv_cache.committed_blocks}/{stats['total_blocks']}"
         )
 
-    def release_state(self, state: object) -> None:
-        if isinstance(state, ScheduledKVState):
-            if not state.block_table.released:
-                self.kv_cache.release(state.block_table)
-
     def clear_finished_requests(self, finished_req_ids: Iterable[str]) -> None:
         """Evict finished or preempted requests from persistent GPU batch buffers."""
         ids = tuple(finished_req_ids)

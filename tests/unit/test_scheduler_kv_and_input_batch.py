@@ -380,7 +380,6 @@ class GPUInputBatchTest(TestCase):
         row1 = ScheduledRequestInput(
             [10, 11, 12],
             ScheduledKVState(t1),
-            None,
             True,
             False,
             request_id="req-1",
@@ -391,7 +390,6 @@ class GPUInputBatchTest(TestCase):
         row2 = ScheduledRequestInput(
             [20, 21, 22, 23, 24],
             ScheduledKVState(t2),
-            None,
             True,
             False,
             request_id="req-2",
@@ -447,7 +445,6 @@ class GPUInputBatchTest(TestCase):
         row2_next = ScheduledRequestInput(
             [25, 26, 27, 28],
             ScheduledKVState(t2),
-            None,
             True,
             False,
             request_id="req-2",
@@ -487,9 +484,9 @@ class GPUInputBatchTest(TestCase):
         self.addCleanup(manager.release, t2)
 
         batch.update_states([
-            ScheduledRequestInput([1, 2, 3, 4], ScheduledKVState(t1), None, True, False,
+            ScheduledRequestInput([1, 2, 3, 4], ScheduledKVState(t1), True, False,
                        request_id="req-1", block_table=t1, new_block_ids=tuple(b1), old_token_count=0),
-            ScheduledRequestInput([5, 6, 7, 8], ScheduledKVState(t2), None, True, False,
+            ScheduledRequestInput([5, 6, 7, 8], ScheduledKVState(t2), True, False,
                        request_id="req-2", block_table=t2, new_block_ids=tuple(b2), old_token_count=0),
         ])
 
@@ -497,9 +494,9 @@ class GPUInputBatchTest(TestCase):
         t1, b1_extra, _ = manager.allocate_slots(t1, 1)
         t3, b3, _ = manager.allocate_slots(None, 8)
         failing_rows = [
-            ScheduledRequestInput([9], ScheduledKVState(t1), None, True, True,
+            ScheduledRequestInput([9], ScheduledKVState(t1), True, True,
                        request_id="req-1", block_table=t1, new_block_ids=tuple(b1_extra), old_token_count=4),
-            ScheduledRequestInput([10] * 8, ScheduledKVState(t3), None, True, False,
+            ScheduledRequestInput([10] * 8, ScheduledKVState(t3), True, False,
                        request_id="req-3", block_table=t3, new_block_ids=tuple(b3), old_token_count=0),
         ]
         with self.assertRaises(BackendBatchOutOfMemory):
@@ -524,7 +521,7 @@ class GPUInputBatchTest(TestCase):
         t3_retry, b3_retry, _ = manager.allocate_slots(None, 4)
         self.addCleanup(manager.release, t3_retry)
         retry_row = ScheduledRequestInput(
-            [10] * 4, ScheduledKVState(t3_retry), None, False, False,
+            [10] * 4, ScheduledKVState(t3_retry), False, False,
             request_id="req-3", block_table=t3_retry, new_block_ids=tuple(b3_retry), old_token_count=0,
         )
         with batch.transaction([retry_row], finished_req_ids={"req-2"}):
@@ -689,9 +686,10 @@ class StartupMemoryProfilingTest(TestCase):
         self.assertFalse(hasattr(TorchCausalLMBackend, "prefill_chunk"))
         self.assertFalse(hasattr(TorchCausalLMBackend, "decode_step"))
         self.assertFalse(hasattr(TorchCausalLMBackend, "scheduler_managed_kv"))
+        self.assertFalse(hasattr(TorchCausalLMBackend, "release_state"))
         self.assertFalse(hasattr(PagedKVCacheManager, "reserve_batch"))
 
-        unmanaged_row = ScheduledRequestInput([1, 2], None, None, sample=True, decode=False)
+        unmanaged_row = ScheduledRequestInput([1, 2], None, sample=True, decode=False)
         with self.assertRaisesRegex(RequestBatchError, "missing scheduler-allocated KV block table"):
             backend._validate_managed_rows([unmanaged_row])
 
@@ -699,7 +697,6 @@ class StartupMemoryProfilingTest(TestCase):
         mismatched_row = ScheduledRequestInput(
             [1, 2],
             ScheduledKVState(table),
-            None,
             sample=True,
             decode=False,
             block_table=table,
@@ -708,3 +705,75 @@ class StartupMemoryProfilingTest(TestCase):
         with self.assertRaisesRegex(RequestBatchError, "does not match scheduled range"):
             backend._validate_managed_rows([mismatched_row])
         manager.release(table)
+
+    def test_single_row_retry_capacity_shortage_keeps_running_request_for_next_step(self):
+        # 4 blocks total (block_size=4): r1 and r2 each prefill 1 block (free_blocks == 2),
+        # then Step 2 schedules a 2-row decode batch [r1, r2] which fails with OOM and splits
+        # into single-row retries [r1] and [r2]. If the pool has 0 free blocks when the 1-row
+        # retry allocates, Scheduler must keep running requests RUNNING (for next-step
+        # preemption/re-budgeting) instead of failing them.
+        from unittest.mock import patch
+        from tinyllm.scheduler import Scheduler
+
+        backend = _SchedulerManagedKVBackend(num_blocks=4, block_size=4)
+        scheduler = Scheduler(
+            backend,
+            EngineConfig(
+                async_scheduling=False,
+                max_num_seqs=2,
+                prefill_chunk_size=4,
+                enable_prefix_caching=False,
+                kv_admission_watermark_blocks=0,
+            ),
+        )
+        self.addCleanup(scheduler.finish_shutdown)
+
+        r1 = scheduler.add_request("abcd", max_tokens=2)
+        r2 = scheduler.add_request("efgh", max_tokens=2)
+        # Step 1: both prefill 4 tokens (1 block each); 2 free blocks remain.
+        self.assertTrue(scheduler.step())
+        self.assertEqual(backend.kv_cache.manager.free_blocks, 2)
+        self.assertEqual((r1.status, r2.status), (RequestStatus.RUNNING, RequestStatus.RUNNING))
+
+        orig_execute = backend.execute_batch
+        orig_rollback = scheduler._rollback_scheduled_output
+        failed_once = {"done": False}
+        pinned = []
+
+        def fail_two_row_decode_once(rows, *, prefill_backend="packed", finished_req_ids=()):
+            if not failed_once["done"] and len(rows) == 2:
+                failed_once["done"] = True
+                raise BackendBatchOutOfMemory("transient device OOM")
+            return orig_execute(
+                rows, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
+            )
+
+        def pin_free_blocks_on_rollback(output):
+            orig_rollback(output)
+            if not pinned and backend.kv_cache.manager.free_blocks > 0:
+                pinned.append(
+                    backend.kv_cache.manager.allocate(
+                        backend.kv_cache.manager.free_blocks * 4
+                    )
+                )
+
+        with (
+            patch.object(backend, "execute_batch", side_effect=fail_two_row_decode_once),
+            patch.object(scheduler, "_rollback_scheduled_output", side_effect=pin_free_blocks_on_rollback),
+        ):
+            self.assertTrue(scheduler.step())
+
+        # Both running rows hit KVCacheOutOfBlocks during 1-row retry and must stay RUNNING.
+        self.assertEqual(r1.status, RequestStatus.RUNNING)
+        self.assertEqual(r2.status, RequestStatus.RUNNING)
+        self.assertIsNone(r1.error)
+        self.assertIsNone(r2.error)
+
+        # Release the temporary pin and verify both requests finish cleanly.
+        for tbl in pinned:
+            backend.kv_cache.manager.release(tbl)
+        while scheduler.step():
+            pass
+        self.assertEqual(r1.status, RequestStatus.FINISHED)
+        self.assertEqual(r2.status, RequestStatus.FINISHED)
+        self.assertEqual(backend.kv_cache.manager.free_blocks, 4)

@@ -5,7 +5,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from ..kv_cache import BlockTable, PrefixMatch
+from ..kv_cache import BlockTable
 
 
 class RequestBatchError(ValueError):
@@ -47,11 +47,10 @@ class ScheduledKVState:
 
 @dataclass(frozen=True)
 class ScheduledRequestInput:
-    """One request's token slice, state, and sampling and decode hints."""
+    """One request's token slice, KV state, and sampling and decode hints."""
 
     tokens: Sequence[int]
     state: object | None
-    prefix_match: PrefixMatch | None
     sample: bool
     decode: bool
     request_id: str = ""
@@ -87,8 +86,7 @@ class SyncBatchOutput:
 class ModelBackend(Protocol):
     """Execute a batch of request token slices.
 
-    RequestBatchError, KVBatchCapacityError, and BackendBatchOutOfMemory
-    must leave input state reusable.
+    RequestBatchError and BackendBatchOutOfMemory must leave input state reusable.
     BackendFatalError signals that further calls on this backend are unsafe.
     """
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 
-from tinyllm.kv_cache import PrefixMatch
 from tinyllm.model_executor.interfaces import AsyncBatchOutput, ScheduledRequestInput, SyncBatchOutput
 
 
@@ -84,7 +83,6 @@ class FakeBackend:
             results = self.prefill_chunk(
                 [row.tokens for row in rows],
                 [row.state for row in rows],
-                [row.prefix_match for row in rows],
                 [row.sample for row in rows],
                 prefill_backend=prefill_backend,
             )
@@ -108,7 +106,6 @@ class FakeBackend:
         self,
         token_chunks: Sequence[Sequence[int]],
         states: Sequence[object | None],
-        prefix_matches: Sequence[PrefixMatch | None],
         final_chunks: Sequence[bool],
         *,
         prefill_backend: str = "hf",

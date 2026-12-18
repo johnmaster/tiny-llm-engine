@@ -10,7 +10,7 @@ from typing import Any
 
 from ..config import EngineConfig
 from ..core import Request, RequestStatus
-from ..kv_cache import ExactPrefixCache, KVBatchCapacityError, KVCacheOutOfBlocks, PrefixMatch
+from ..kv_cache import ExactPrefixCache, KVCacheOutOfBlocks, PrefixMatch
 from ..model_executor.interfaces import (
     PLACEHOLDER_TOKEN_ID,
     AsyncBatchOutput,
@@ -343,7 +343,6 @@ class Scheduler:
                     self._replay_count += 1
                 req.prefill_chunks += int(not row.decode)
             req.state = state
-            req.prefix_match = None
 
     def _call_backend_async(self, scheduler_output: SchedulerOutput) -> AsyncBatchOutput:
         return self.backend.execute_batch_async(
@@ -580,15 +579,13 @@ class Scheduler:
             ]
             if remaining:
                 pending.append(remaining)
-        elif isinstance(initial_error, (KVBatchCapacityError, BackendBatchOutOfMemory)):
+        elif isinstance(initial_error, BackendBatchOutOfMemory):
             active = [req for req in batch if req.status == RequestStatus.RUNNING]
             if len(active) > 1:
                 mid = len(active) // 2
                 pending.extend((active[mid:], active[:mid]))
             elif active:
-                self._handle_single_retry_error(
-                    active[0], scheduled, initial_error, deferred, pending
-                )
+                self._handle_single_retry_error(active[0], scheduled, initial_error, pending)
         else:
             self._fail_requests(
                 [req for req in batch if req.status == RequestStatus.RUNNING], initial_error
@@ -603,7 +600,7 @@ class Scheduler:
             sub_replaced: set[str] = set()
             with self._lock:
                 if self._kv_manager is not None:
-                    alloc_failed: Exception | None = None
+                    alloc_failed = False
                     allocated_reqs: list[Request] = []
                     for req in sub_batch:
                         try:
@@ -616,19 +613,19 @@ class Scheduler:
                                 replaced_rows=sub_replaced,
                             )
                             allocated_reqs.append(req)
-                        except KVCacheOutOfBlocks as exc:
-                            alloc_failed = KVBatchCapacityError(str(exc))
+                        except KVCacheOutOfBlocks:
+                            alloc_failed = True
                             break
-                    if alloc_failed is not None:
+                    if alloc_failed:
                         for done_req in allocated_reqs:
                             self._rollback_allocation(done_req, sub_allocs.get(done_req.request_id))
                         if len(sub_batch) > 1:
                             mid = len(sub_batch) // 2
                             pending.extend((sub_batch[mid:], sub_batch[:mid]))
-                        else:
-                            self._handle_single_retry_error(
-                                sub_batch[0], scheduled, alloc_failed, deferred, pending
-                            )
+                        elif sub_batch[0].state is None:
+                            # Unstarted request cannot fit right now; return it to waiting.
+                            deferred.append(sub_batch[0])
+                        # Running requests keep their existing KV state for next-step budgeting.
                         continue
                 sub_rows = [
                     self._batch_input(
@@ -668,14 +665,14 @@ class Scheduler:
                 self._fail_requests([sub_batch[exc.row]], exc)
                 pending.append(sub_batch[: exc.row] + sub_batch[exc.row + 1 :])
                 continue
-            except (KVBatchCapacityError, BackendBatchOutOfMemory) as exc:
+            except BackendBatchOutOfMemory as exc:
                 with self._lock:
                     self._rollback_scheduled_output(sub_output)
                 if len(sub_batch) > 1:
                     mid = len(sub_batch) // 2
                     pending.extend((sub_batch[mid:], sub_batch[:mid]))
                     continue
-                self._handle_single_retry_error(sub_batch[0], scheduled, exc, deferred, pending)
+                self._handle_single_retry_error(sub_batch[0], scheduled, exc, pending)
                 continue
             except BackendFatalError as exc:
                 with self._lock:
@@ -709,13 +706,10 @@ class Scheduler:
         req: Request,
         scheduled: dict[str, int],
         exc: Exception,
-        deferred: list[Request],
         pending: list[list[Request]],
     ) -> None:
         count = scheduled[req.request_id]
-        if isinstance(exc, KVBatchCapacityError):
-            self._handle_capacity_error(req, count, exc, deferred)
-        elif count > 1:
+        if count > 1:
             limit = count // 2
             req._prefill_chunk_limit = limit
             req._prefill_full_chunk_streak = 0
@@ -840,15 +834,6 @@ class Scheduler:
         """Identify a request that has finished its prompt and can advance one token."""
         return computed >= len(req.prompt_tokens) and total - computed == 1
 
-    def _append_blocks(self, req: Request, count: int) -> int:
-        manager = self._kv_manager
-        if manager is None:
-            return 0
-        table = getattr(req.state, "block_table", None)
-        if table is None and req.prefix_match is not None:
-            table = req.prefix_match.block_table
-        return manager.blocks_required_for_append(table, count)
-
     def _reset_for_requeue(self, req: Request, status: RequestStatus) -> bool:
         """Release KV and reset admission and prefill progress for a waiting request.
 
@@ -871,26 +856,6 @@ class Scheduler:
         req.num_output_placeholders = 0
         req.status = status
         return True
-
-    def _handle_capacity_error(
-        self,
-        req: Request,
-        count: int,
-        error: KVBatchCapacityError,
-        deferred: list[Request],
-    ) -> None:
-        if req.state is None:
-            deferred.append(req)
-            return
-        if req.status != RequestStatus.RUNNING:
-            return
-        # A matching page cost lets the next step budget this row against the new pool state.
-        if (
-            error.required_blocks is None
-            or self._kv_manager is None
-            or error.required_blocks != self._append_blocks(req, count)
-        ):
-            self._fail_requests([req], error)
 
     @staticmethod
     def _batch_input(
@@ -925,7 +890,6 @@ class Scheduler:
         return ScheduledRequestInput(
             tokens,
             req.state,
-            req.prefix_match,
             sample,
             decode,
             request_id=req.request_id,
@@ -1179,11 +1143,7 @@ class Scheduler:
             req.ready.set()
 
     def _release_request_state(self, req: Request) -> None:
-        """Release the request state and any separate prefix match.
-
-        A prefix table shared with the current state is released through that
-        state. If backend cleanup fails, try the saved manager and report errors.
-        """
+        """Release scheduler-owned KV block tables for this request."""
         clear_prev = getattr(self.backend, "clear_prev_sampled", None)
         if clear_prev is not None:
             clear_prev((req.request_id,))
@@ -1192,6 +1152,7 @@ class Scheduler:
         state_table = getattr(req.state, "block_table", None)
         match_table = getattr(req.prefix_match, "block_table", None)
         req.prefix_match = None
+        req.state = None
         manager = self._kv_manager
         errors: list[Exception] = []
         if manager is not None and match_table is not None and match_table is not state_table:
@@ -1201,33 +1162,13 @@ class Scheduler:
             except Exception as exc:
                 errors.append(exc)
 
-        state = req.state
-        req.state = None
-        if state is not None:
-            if state_table is not None:
-                req.released_block_ids = list(state_table.block_ids)
-            if isinstance(state, ScheduledKVState):
-                if manager is not None and not state.block_table.released:
-                    try:
-                        manager.release(state.block_table)
-                    except Exception as exc:
-                        errors.append(exc)
-            else:
-                release_state = getattr(self.backend, "release_state", None)
-                if release_state is not None:
-                    try:
-                        release_state(state)
-                    except Exception as exc:
-                        errors.append(exc)
-                        if (
-                            manager is not None
-                            and state_table is not None
-                            and not state_table.released
-                        ):
-                            try:
-                                manager.release(state_table)
-                            except Exception as fallback_exc:
-                                errors.append(fallback_exc)
+        if state_table is not None:
+            req.released_block_ids = list(state_table.block_ids)
+            if manager is not None and not state_table.released:
+                try:
+                    manager.release(state_table)
+                except Exception as exc:
+                    errors.append(exc)
         if errors:
             raise RuntimeError("; ".join(str(error) for error in errors))
 
