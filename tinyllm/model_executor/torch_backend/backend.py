@@ -398,7 +398,7 @@ class TorchCausalLMBackend:
         self._paged_attention_calls = [0] * num_paged_layers
         self._paged_prefill_calls = [0] * num_paged_layers
         if not self._paged_decode_enabled:
-            if getattr(config, "model_type", None) in ("qwen2", "qwen3"):
+            if getattr(config, "model_type", None) == "qwen3":
                 raise RuntimeError(
                     f"This Transformers {config.model_type} implementation is not supported "
                     "by the registered model adapter"

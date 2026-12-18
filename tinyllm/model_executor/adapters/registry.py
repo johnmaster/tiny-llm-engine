@@ -5,10 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 from .base import ModelAdapter
-from .qwen2 import Qwen2Adapter
 from .qwen3 import Qwen3Adapter
 
-_ADAPTERS: list[type[ModelAdapter]] = [Qwen2Adapter, Qwen3Adapter]
+_ADAPTERS: list[type[ModelAdapter]] = [Qwen3Adapter]
 
 
 def register_model_adapter(adapter_type: type[ModelAdapter]) -> None:

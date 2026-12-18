@@ -424,9 +424,8 @@ class PagedKVCacheManager:
             else:
                 block_id, _ = self._cached_free.popitem(last=False)
                 self._forget_cached_block(block_id)
-            ids.append(block_id)
-        for block_id in ids:
             self._ref_counts[block_id] = 1
+            ids.append(block_id)
         return ids
 
     def _blocks_for(self, num_tokens: int) -> int:
