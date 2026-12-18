@@ -21,7 +21,7 @@ from ..adapters import resolve_model_adapter
 from ..interfaces import (
     BackendBatchOutOfMemory,
     BackendFatalError,
-    BatchInput,
+    ScheduledRequestInput,
     RequestBatchError,
     ScheduledKVState,
     is_eos_token,
@@ -898,7 +898,7 @@ class TorchCausalLMBackend:
                     src_t = torch.tensor(src_indices, dtype=torch.int64, device=self.device)
                 target_1d.scatter_(0, dst_t, src_tensor[src_t])
 
-    def _has_scheduler_managed_tables(self, rows: Sequence[BatchInput]) -> bool:
+    def _has_scheduler_managed_tables(self, rows: Sequence[ScheduledRequestInput]) -> bool:
         managed = [row.block_table is not None for row in rows]
         if any(managed) and not all(managed):
             bad_row = managed.index(False)
@@ -909,7 +909,7 @@ class TorchCausalLMBackend:
 
     def _validate_managed_rows(
         self,
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         *,
         require_nonempty_history: bool = False,
     ) -> tuple[list[BlockTable], list[int], list[int]]:
@@ -947,7 +947,7 @@ class TorchCausalLMBackend:
 
     def execute_batch_async(
         self,
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         *,
         prefill_backend: str = "packed",
         finished_req_ids: Iterable[str] = (),
@@ -980,7 +980,7 @@ class TorchCausalLMBackend:
 
     def _execute_packed_async(
         self,
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         *,
         finished_req_ids: Sequence[str] = (),
     ) -> AsyncTorchBatchOutput:
@@ -1134,7 +1134,7 @@ class TorchCausalLMBackend:
 
     def _prefill_chunk_async(
         self,
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         *,
         prefill_backend: str = "hf",
         finished_req_ids: Sequence[str] = (),
@@ -1267,7 +1267,7 @@ class TorchCausalLMBackend:
 
     def _decode_step_async(
         self,
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         *,
         finished_req_ids: Sequence[str] = (),
     ) -> AsyncTorchBatchOutput:
@@ -1437,7 +1437,7 @@ class TorchCausalLMBackend:
 
     def execute_batch(
         self,
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         *,
         prefill_backend: str = "packed",
         finished_req_ids: Iterable[str] = (),
@@ -1472,7 +1472,7 @@ class TorchCausalLMBackend:
             for token, state in results
         ]
 
-    def _execute_packed(self, rows: Sequence[BatchInput]) -> list[tuple[int | None, object, bool]]:
+    def _execute_packed(self, rows: Sequence[ScheduledRequestInput]) -> list[tuple[int | None, object, bool]]:
         torch, device = self.torch, self.device
         originals = [
             self._validate_row(index, row.tokens, row.state, row.prefix_match)

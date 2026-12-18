@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 from ..core import Request
 from ..kv_cache import BlockTable
-from ..model_executor.interfaces import BatchInput
+from ..model_executor.interfaces import ScheduledRequestInput
 
 
 @dataclass(frozen=True)
@@ -28,7 +28,7 @@ class SchedulerOutput:
     sched_step_seq: int
     requests: list[Request] = field(default_factory=list)
     scheduled_tokens: dict[str, int] = field(default_factory=dict)
-    rows: list[BatchInput] = field(default_factory=list)
+    rows: list[ScheduledRequestInput] = field(default_factory=list)
     resuming: set[str] = field(default_factory=set)
     total_num_scheduled_tokens: int = 0
     new_block_ids: dict[str, tuple[int, ...]] = field(default_factory=dict)

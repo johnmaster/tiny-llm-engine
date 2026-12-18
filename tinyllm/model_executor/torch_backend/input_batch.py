@@ -6,7 +6,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
-from ..interfaces import BatchInput
+from ..interfaces import ScheduledRequestInput
 
 
 class CpuGpuBuffer:
@@ -457,7 +457,7 @@ class GPUInputBatch:
 
     def update_states(
         self,
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         finished_req_ids: Iterable[str] = (),
     ) -> None:
         """Apply finished removals, incremental block appends, and align rows to ``0..B-1``."""
@@ -465,7 +465,7 @@ class GPUInputBatch:
         for target_idx, row in enumerate(rows):
             req_id = row.request_id
             if not req_id:
-                raise ValueError("persistent GPUInputBatch requires non-empty BatchInput.request_id")
+                raise ValueError("persistent GPUInputBatch requires non-empty ScheduledRequestInput.request_id")
             if req_id not in self.req_id_to_index:
                 block_ids = (
                     row.block_table.block_ids
@@ -513,7 +513,7 @@ class GPUInputBatch:
     @contextmanager
     def transaction(
         self,
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         finished_req_ids: Iterable[str] = (),
     ) -> Iterator[None]:
         """Atomically update persistent batch state, rolling back on any failure."""

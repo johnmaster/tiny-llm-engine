@@ -46,7 +46,7 @@ class ScheduledKVState:
 
 
 @dataclass(frozen=True)
-class BatchInput:
+class ScheduledRequestInput:
     """One request's token slice, state, and sampling and decode hints."""
 
     tokens: Sequence[int]
@@ -98,7 +98,7 @@ class ModelBackend(Protocol):
     def decode(self, tokens: Sequence[int]) -> str: ...
     def execute_batch(
         self,
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         *,
         prefill_backend: str = "packed",
     ) -> list[tuple[int | None, object, bool]]:

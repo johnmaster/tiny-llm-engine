@@ -16,7 +16,7 @@ from tinyllm.model_executor.interfaces import (
     PLACEHOLDER_TOKEN_ID,
     BackendBatchOutOfMemory,
     BackendFatalError,
-    BatchInput,
+    ScheduledRequestInput,
     RequestBatchError,
     is_eos_token,
 )
@@ -60,7 +60,7 @@ class _AsyncBlockBackend(FakeBackend):
             manager=PagedKVCacheManager(num_blocks, block_size=block_size)
         )
         self.events: list[tuple[str, int]] = []
-        self.launched_rows: list[list[BatchInput]] = []
+        self.launched_rows: list[list[ScheduledRequestInput]] = []
         self._launch_seq = 0
         self._next_token_fn = None
 

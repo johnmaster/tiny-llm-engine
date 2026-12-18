@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 from tinyllm.kv_cache import PrefixMatch
-from tinyllm.model_executor.interfaces import AsyncBatchOutput, BatchInput, SyncBatchOutput
+from tinyllm.model_executor.interfaces import AsyncBatchOutput, ScheduledRequestInput, SyncBatchOutput
 
 
 _DECODE_RESPONSE = "K, this is the tiny-llm test backend."
@@ -43,13 +43,13 @@ class FakeBackend:
 
     def execute_batch_async(
         self,
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         *,
         prefill_backend: str = "packed",
     ) -> AsyncBatchOutput:
         """Resolve placeholder decode tokens from cached previous outputs."""
         prev_tokens = self._prev_sampled_map()
-        resolved: list[BatchInput] = []
+        resolved: list[ScheduledRequestInput] = []
         for row in rows:
             if row.placeholder_input:
                 if row.request_id not in prev_tokens:
@@ -69,7 +69,7 @@ class FakeBackend:
 
     def execute_batch(
         self,
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         *,
         prefill_backend: str = "packed",
     ) -> list[tuple[int | None, object, bool]]:

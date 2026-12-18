@@ -18,7 +18,7 @@ except ImportError as exc:
     raise SkipTest(f"Qwen3 tests require Transformers with Qwen3 support: {exc}") from exc
 
 from tinyllm.kv_cache import KVBatchCapacityError, PrefixMatch
-from tinyllm.model_executor.interfaces import BatchInput, BackendBatchOutOfMemory
+from tinyllm.model_executor.interfaces import ScheduledRequestInput, BackendBatchOutOfMemory
 from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 from tinyllm.model_executor.safetensors_checkpoint import SafetensorsCheckpoint
 from tinyllm.model_executor.models.qwen3 import Qwen3ForCausalLM, load_qwen3
@@ -156,8 +156,8 @@ class Qwen3CheckpointTest(TestCase):
         self.addCleanup(backend.release_state, short_state)
 
         rows = [
-            BatchInput([sampled], short_state, None, sample=True, decode=True),
-            BatchInput([6, 7, 8], None, None, sample=False, decode=False),
+            ScheduledRequestInput([sampled], short_state, None, sample=True, decode=True),
+            ScheduledRequestInput([6, 7, 8], None, None, sample=False, decode=False),
         ]
         with patch.object(backend.model, "forward", wraps=backend.model.forward) as forward:
             [(short_token, _, _), (partial_token, long_state, _)] = backend.execute_batch(rows)
@@ -173,7 +173,7 @@ class Qwen3CheckpointTest(TestCase):
         self.assertEqual(short_state.token_count, 4)
 
         [(long_token, _, _)] = backend.execute_batch([
-            BatchInput([9, 10], long_state, None, sample=True, decode=False),
+            ScheduledRequestInput([9, 10], long_state, None, sample=True, decode=False),
         ])
         expected = reference(torch.tensor([[6, 7, 8, 9, 10]])).logits[0, -1].argmax().item()
         self.assertEqual(long_token, expected)
@@ -184,8 +184,8 @@ class Qwen3CheckpointTest(TestCase):
         self.reference_model().save_pretrained(self.path)
         backend = self.load_backend()
         rows = [
-            BatchInput([2, 3, 4], None, None, sample=False, decode=False),
-            BatchInput([5], None, None, sample=False, decode=False),
+            ScheduledRequestInput([2, 3, 4], None, None, sample=False, decode=False),
+            ScheduledRequestInput([5], None, None, sample=False, decode=False),
         ]
         with patch.object(backend.model.lm_head, "forward", wraps=backend.model.lm_head.forward) as head:
             results = backend.execute_batch(rows)

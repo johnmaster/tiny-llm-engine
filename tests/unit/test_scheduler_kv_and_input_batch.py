@@ -15,7 +15,7 @@ from tinyllm.kv_cache import PagedKVCacheManager
 from tests.unit.fake_backend import FakeBackend
 from tinyllm.model_executor.interfaces import (
     BackendBatchOutOfMemory,
-    BatchInput,
+    ScheduledRequestInput,
     RequestBatchError,
     ScheduledKVState,
     SyncBatchOutput,
@@ -37,7 +37,7 @@ class _SchedulerManagedKVBackend(FakeBackend):
         self.kv_cache = SimpleNamespace(
             manager=PagedKVCacheManager(num_blocks, block_size=block_size)
         )
-        self.seen_rows: list[list[BatchInput]] = []
+        self.seen_rows: list[list[ScheduledRequestInput]] = []
         self.seen_finished: list[set[str]] = []
         self.cleared_idle_finished: list[set[str]] = []
 
@@ -378,7 +378,7 @@ class GPUInputBatchTest(TestCase):
         self.addCleanup(manager.release, t1)
         self.addCleanup(manager.release, t2)
 
-        row1 = BatchInput(
+        row1 = ScheduledRequestInput(
             [10, 11, 12],
             ScheduledKVState(t1),
             None,
@@ -389,7 +389,7 @@ class GPUInputBatchTest(TestCase):
             new_block_ids=tuple(b1),
             old_token_count=0,
         )
-        row2 = BatchInput(
+        row2 = ScheduledRequestInput(
             [20, 21, 22, 23, 24],
             ScheduledKVState(t2),
             None,
@@ -445,7 +445,7 @@ class GPUInputBatchTest(TestCase):
         # Finish req-1, incrementally append a block to req-2 (now crossing to 3rd block -> auto-grow!).
         t2, b2_more, _ = manager.allocate_slots(t2, 4)
         self.assertEqual(len(b2_more), 1)
-        row2_next = BatchInput(
+        row2_next = ScheduledRequestInput(
             [25, 26, 27, 28],
             ScheduledKVState(t2),
             None,
@@ -488,9 +488,9 @@ class GPUInputBatchTest(TestCase):
         self.addCleanup(manager.release, t2)
 
         batch.update_states([
-            BatchInput([1, 2, 3, 4], ScheduledKVState(t1), None, True, False,
+            ScheduledRequestInput([1, 2, 3, 4], ScheduledKVState(t1), None, True, False,
                        request_id="req-1", block_table=t1, new_block_ids=tuple(b1), old_token_count=0),
-            BatchInput([5, 6, 7, 8], ScheduledKVState(t2), None, True, False,
+            ScheduledRequestInput([5, 6, 7, 8], ScheduledKVState(t2), None, True, False,
                        request_id="req-2", block_table=t2, new_block_ids=tuple(b2), old_token_count=0),
         ])
 
@@ -498,9 +498,9 @@ class GPUInputBatchTest(TestCase):
         t1, b1_extra, _ = manager.allocate_slots(t1, 1)
         t3, b3, _ = manager.allocate_slots(None, 8)
         failing_rows = [
-            BatchInput([9], ScheduledKVState(t1), None, True, True,
+            ScheduledRequestInput([9], ScheduledKVState(t1), None, True, True,
                        request_id="req-1", block_table=t1, new_block_ids=tuple(b1_extra), old_token_count=4),
-            BatchInput([10] * 8, ScheduledKVState(t3), None, True, False,
+            ScheduledRequestInput([10] * 8, ScheduledKVState(t3), None, True, False,
                        request_id="req-3", block_table=t3, new_block_ids=tuple(b3), old_token_count=0),
         ]
         with self.assertRaises(BackendBatchOutOfMemory):
@@ -524,7 +524,7 @@ class GPUInputBatchTest(TestCase):
         manager.rollback_slots(t3, 0, b3, created_table=True)
         t3_retry, b3_retry, _ = manager.allocate_slots(None, 4)
         self.addCleanup(manager.release, t3_retry)
-        retry_row = BatchInput(
+        retry_row = ScheduledRequestInput(
             [10] * 4, ScheduledKVState(t3_retry), None, False, False,
             request_id="req-3", block_table=t3_retry, new_block_ids=tuple(b3_retry), old_token_count=0,
         )

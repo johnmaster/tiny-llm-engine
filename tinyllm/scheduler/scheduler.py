@@ -16,7 +16,7 @@ from ..model_executor.interfaces import (
     AsyncBatchOutput,
     BackendBatchOutOfMemory,
     BackendFatalError,
-    BatchInput,
+    ScheduledRequestInput,
     ModelBackend,
     RequestBatchError,
     ScheduledKVState,
@@ -316,7 +316,7 @@ class Scheduler:
             req.num_in_flight_tokens += count
             req._last_sched_seq = scheduler_output.sched_step_seq
 
-    def _rollback_scheduled_row(self, req: Request, row: BatchInput) -> None:
+    def _rollback_scheduled_row(self, req: Request, row: ScheduledRequestInput) -> None:
         """Undo ``_update_after_schedule`` for a row that did not launch."""
         count = len(row.tokens)
         req.num_computed_tokens = max(0, req.num_computed_tokens - count)
@@ -332,7 +332,7 @@ class Scheduler:
     def _on_batch_launched(
         self,
         requests: Sequence[Request],
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         states: Sequence[object],
         *,
         resuming: set[str] | None = None,
@@ -368,7 +368,7 @@ class Scheduler:
 
     def _call_backend_sync(
         self,
-        rows: Sequence[BatchInput],
+        rows: Sequence[ScheduledRequestInput],
         *,
         finished_req_ids: set[str] | None = None,
     ) -> list[tuple[int | None, object, bool]]:
@@ -944,7 +944,7 @@ class Scheduler:
         allocation: SlotAllocationRecord | None = None,
         new_blocks: tuple[int, ...] = (),
         resumed_from_preemption: bool = False,
-    ) -> BatchInput:
+    ) -> ScheduledRequestInput:
         start = req.num_computed_tokens
         end = start + count
         total = req.num_tokens_with_placeholders
@@ -966,7 +966,7 @@ class Scheduler:
                 else (req.state is not None)
             )
             decode = sample and count == 1 and bool(req.output_tokens) and has_existing_state
-        return BatchInput(
+        return ScheduledRequestInput(
             tokens,
             req.state,
             req.prefix_match,
@@ -983,7 +983,7 @@ class Scheduler:
     def _apply_output(
         self,
         req: Request,
-        row: BatchInput,
+        row: ScheduledRequestInput,
         output: tuple[int | None, object, bool],
         *,
         is_stale: bool = False,
@@ -999,7 +999,7 @@ class Scheduler:
     def _apply_sampled_token(
         self,
         req: Request,
-        row: BatchInput,
+        row: ScheduledRequestInput,
         token: int | None,
         backend_done: bool,
     ) -> bool:
@@ -1013,7 +1013,7 @@ class Scheduler:
     def _update_request_with_output(
         self,
         req: Request,
-        row: BatchInput,
+        row: ScheduledRequestInput,
         token: int | None,
         backend_done: bool,
         *,

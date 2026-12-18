@@ -8,7 +8,7 @@ is still executing on the device.
 from __future__ import annotations
 
 from ..core import Request, RequestStatus
-from ..model_executor.interfaces import BatchInput
+from ..model_executor.interfaces import ScheduledRequestInput
 from .output import SchedulerOutput
 from .scheduler import Scheduler
 
@@ -27,7 +27,7 @@ class AsyncScheduler(Scheduler):
             # the next step can schedule decode immediately without waiting for D2H.
             req.num_output_placeholders += 1
 
-    def _rollback_scheduled_row(self, req: Request, row: BatchInput) -> None:
+    def _rollback_scheduled_row(self, req: Request, row: ScheduledRequestInput) -> None:
         super()._rollback_scheduled_row(req, row)
         if row.sample:
             req.num_output_placeholders = max(0, req.num_output_placeholders - 1)
@@ -35,7 +35,7 @@ class AsyncScheduler(Scheduler):
     def _update_request_with_output(
         self,
         req: Request,
-        row: BatchInput,
+        row: ScheduledRequestInput,
         token: int | None,
         backend_done: bool,
         *,
