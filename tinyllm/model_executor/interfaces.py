@@ -50,7 +50,7 @@ class ScheduledRequestInput:
     """One request's token slice, KV state, and sampling and decode hints."""
 
     tokens: Sequence[int]
-    state: object | None
+    state: ScheduledKVState | None
     sample: bool
     decode: bool
     request_id: str = ""
@@ -65,9 +65,9 @@ class AsyncBatchOutput(Protocol):
     """Handle for an in-flight batch whose KV states are committed at launch."""
 
     @property
-    def states(self) -> Sequence[object]: ...
+    def states(self) -> Sequence[ScheduledKVState | None]: ...
 
-    def get_output(self) -> list[tuple[int | None, object, bool]]:
+    def get_output(self) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
         """Wait for the batch result to reach the host and return per-row outputs."""
         ...
 
@@ -75,11 +75,13 @@ class AsyncBatchOutput(Protocol):
 class SyncBatchOutput:
     """Immediate ``AsyncBatchOutput`` adapter for synchronous backends."""
 
-    def __init__(self, outputs: list[tuple[int | None, object, bool]]) -> None:
+    def __init__(
+        self, outputs: list[tuple[int | None, ScheduledKVState | None, bool]]
+    ) -> None:
         self._outputs = outputs
-        self.states: list[object] = [state for _, state, _ in outputs]
+        self.states: list[ScheduledKVState | None] = [state for _, state, _ in outputs]
 
-    def get_output(self) -> list[tuple[int | None, object, bool]]:
+    def get_output(self) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
         return self._outputs
 
 
@@ -100,6 +102,6 @@ class ModelBackend(Protocol):
         *,
         prefill_backend: str = "packed",
         finished_req_ids: Iterable[str] = (),
-    ) -> list[tuple[int | None, object, bool]]:
+    ) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
         """Return the sampled token, updated state, and stop flag for each row."""
         ...

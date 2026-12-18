@@ -263,7 +263,7 @@ class Scheduler:
         manager = self._kv_manager
         assert manager is not None
         had_prefix_match = req.state is None and req.prefix_match is not None
-        existing_table = getattr(req.state, "block_table", None)
+        existing_table = req.state.block_table if req.state is not None else None
         if existing_table is None and req.prefix_match is not None:
             existing_table = req.prefix_match.block_table
         previous_token_count = existing_table.token_count if existing_table is not None else 0
@@ -329,7 +329,7 @@ class Scheduler:
         self,
         requests: Sequence[Request],
         rows: Sequence[ScheduledRequestInput],
-        states: Sequence[object],
+        states: Sequence[ScheduledKVState | None],
         *,
         resuming: set[str] | None = None,
     ) -> None:
@@ -356,7 +356,7 @@ class Scheduler:
         rows: Sequence[ScheduledRequestInput],
         *,
         finished_req_ids: set[str] | None = None,
-    ) -> list[tuple[int | None, object, bool]]:
+    ) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
         return self.backend.execute_batch(
             rows,
             prefill_backend=self.config.prefill_backend,
@@ -454,7 +454,7 @@ class Scheduler:
     def update_from_output(
         self,
         scheduler_output: SchedulerOutput,
-        outputs: Sequence[tuple[int | None, object, bool]],
+        outputs: Sequence[tuple[int | None, ScheduledKVState | None, bool]],
     ) -> None:
         """Apply model outputs to scheduled requests and prune finished work."""
         with self._lock:
@@ -884,7 +884,7 @@ class Scheduler:
             has_existing_state = (
                 (not allocation.created_table and not allocation.had_prefix_match)
                 if allocation is not None
-                else (req.state is not None)
+                else (start >= len(req.prompt_tokens))
             )
             decode = sample and count == 1 and bool(req.output_tokens) and has_existing_state
         return ScheduledRequestInput(
@@ -904,7 +904,7 @@ class Scheduler:
         self,
         req: Request,
         row: ScheduledRequestInput,
-        output: tuple[int | None, object, bool],
+        output: tuple[int | None, ScheduledKVState | None, bool],
         *,
         is_stale: bool = False,
     ) -> bool:
@@ -1149,8 +1149,8 @@ class Scheduler:
             clear_prev((req.request_id,))
         self._finished_req_ids.add(req.request_id)
 
-        state_table = getattr(req.state, "block_table", None)
-        match_table = getattr(req.prefix_match, "block_table", None)
+        state_table = req.state.block_table if req.state is not None else None
+        match_table = req.prefix_match.block_table if req.prefix_match is not None else None
         req.prefix_match = None
         req.state = None
         manager = self._kv_manager

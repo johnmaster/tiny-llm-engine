@@ -29,15 +29,15 @@ class _DeferredOutput:
 
     def __init__(
         self,
-        outputs: list[tuple[int | None, object, bool]],
+        outputs: list[tuple[int | None, ScheduledKVState | None, bool]],
         on_resolve=None,
     ) -> None:
         self._outputs = outputs
-        self.states = [state for _, state, _ in outputs]
+        self.states: list[ScheduledKVState | None] = [state for _, state, _ in outputs]
         self.resolved = False
         self._on_resolve = on_resolve
 
-    def get_output(self) -> list[tuple[int | None, object, bool]]:
+    def get_output(self) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
         if not self.resolved:
             self.resolved = True
             if self._on_resolve is not None:
@@ -124,7 +124,7 @@ class _SyncOnlyBackend:
         return bytes(tokens).decode("utf-8", errors="replace")
 
     def execute_batch(self, rows, *, prefill_backend="packed", finished_req_ids=()):
-        return [(ord("X") if row.sample else None, 1, False) for row in rows]
+        return [(ord("X") if row.sample else None, None, False) for row in rows]
 
 
 class AsyncSchedulerTest(TestCase):

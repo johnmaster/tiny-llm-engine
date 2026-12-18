@@ -40,7 +40,7 @@ class AsyncTorchBatchOutput:
         self,
         *,
         torch: Any,
-        states: list[object],
+        states: list[ScheduledKVState | None],
         sample_flags: list[bool],
         sampled_token_ids: Any | None,
         eos_token_id: int | Sequence[int] | None,
@@ -52,7 +52,7 @@ class AsyncTorchBatchOutput:
         self._sampled_token_ids = sampled_token_ids
         self._sampled_cpu: Any | None = None
         self._ready_event: Any | None = None
-        self._output: list[tuple[int | None, object, bool]] | None = None
+        self._output: list[tuple[int | None, ScheduledKVState | None, bool]] | None = None
 
         if sampled_token_ids is not None and sampled_token_ids.numel() > 0:
             if copy_stream is not None and sampled_token_ids.is_cuda:
@@ -71,7 +71,7 @@ class AsyncTorchBatchOutput:
             else:
                 self._sampled_cpu = sampled_token_ids.to("cpu")
 
-    def get_output(self) -> list[tuple[int | None, object, bool]]:
+    def get_output(self) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
         if self._output is not None:
             return self._output
         if self._ready_event is not None:
@@ -81,7 +81,7 @@ class AsyncTorchBatchOutput:
         sampled_iter = (
             iter(self._sampled_cpu.tolist()) if self._sampled_cpu is not None else iter(())
         )
-        outputs: list[tuple[int | None, object, bool]] = []
+        outputs: list[tuple[int | None, ScheduledKVState | None, bool]] = []
         for sample, state in zip(self._sample_flags, self.states):
             token = int(next(sampled_iter)) if sample else None
             done = token is not None and is_eos_token(token, self._eos_token_id)
@@ -719,7 +719,7 @@ class TorchCausalLMBackend:
         self,
         row: int,
         tokens: Sequence[int],
-        state: object | None,
+        state: ScheduledKVState | None,
         *,
         request_id: str = "",
         placeholder_input: bool = False,
@@ -1046,7 +1046,7 @@ class TorchCausalLMBackend:
                 raise BackendFatalError("model returned the wrong number of packed logits")
             sampled_tensor = logits.argmax(dim=-1) if sampled_positions else None
             self._record_sampled_tokens(sampled_req_ids, sampled_tensor)
-            states: list[object] = [
+            states: list[ScheduledKVState | None] = [
                 row.state if row.state is not None else ScheduledKVState(table)
                 for row, table in zip(rows, tables)
             ]
@@ -1151,7 +1151,7 @@ class TorchCausalLMBackend:
             self._record_sampled_tokens(sampled_req_ids, sampled_tensor)
             if logits_capture is not None:
                 logits_capture.extend(logits.detach().float().cpu().unbind(dim=0))
-            states_out: list[object] = [
+            states_out: list[ScheduledKVState | None] = [
                 row.state if row.state is not None else ScheduledKVState(table)
                 for row, table in zip(rows, tables)
             ]
@@ -1223,7 +1223,7 @@ class TorchCausalLMBackend:
             if sampled_tensor.shape[0] != len(rows):
                 raise BackendFatalError("model returned the wrong decode batch size")
             self._record_sampled_tokens([row.request_id for row in rows], sampled_tensor)
-            states_out: list[object] = [
+            states_out: list[ScheduledKVState | None] = [
                 row.state if row.state is not None else ScheduledKVState(table)
                 for row, table in zip(rows, working)
             ]
@@ -1320,7 +1320,7 @@ class TorchCausalLMBackend:
         *,
         prefill_backend: str = "packed",
         finished_req_ids: Iterable[str] = (),
-    ) -> list[tuple[int | None, object, bool]]:
+    ) -> list[tuple[int | None, ScheduledKVState | None, bool]]:
         """Run a scheduled batch synchronously and return host-side results."""
         return self.execute_batch_async(
             rows,
