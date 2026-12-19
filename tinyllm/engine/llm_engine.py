@@ -163,15 +163,15 @@ class LLMEngine:
                 self._stop.set()
                 self._wakeup.set()
 
-        # Wait for in-flight model calls before releasing their KV tables.
-        if thread is not None:
-            thread.join()
-        else:
-            self._drain_batch_queue()
         if not first_shutdown:
             self._shutdown_complete.wait()
             return
+        # Wait for in-flight model calls before releasing their KV tables.
         try:
+            if thread is not None:
+                thread.join()
+            else:
+                self._drain_batch_queue()
             self._release_resources()
         finally:
             self._shutdown_complete.set()
