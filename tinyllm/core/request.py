@@ -37,7 +37,7 @@ class Request:
     block_table: BlockTable | None = None
     status: RequestStatus = RequestStatus.WAITING
     error: str | None = None
-    ready: Event = field(default_factory=Event, repr=False)
+    done: Event = field(default_factory=Event, repr=False)
     priority: int = 0
     _arrival_order: int = field(default=0, init=False, repr=False, compare=False)
     _prefix_hashes: tuple[bytes, ...] = field(default=(), init=False, repr=False, compare=False)

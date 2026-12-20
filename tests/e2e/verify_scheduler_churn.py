@@ -32,12 +32,12 @@ def wait_until(predicate, timeout: float, description: str) -> None:
 def wait_requests(requests: Sequence[object], timeout: float) -> set[int]:
     deadline = time.monotonic() + timeout
     page_ids: set[int] = set()
-    while not all(request.ready.is_set() for request in requests):
+    while not all(request.done.is_set() for request in requests):
         for request in requests:
             if request.block_table is not None:
                 page_ids.update(request.block_table.block_ids)
         if time.monotonic() >= deadline:
-            unfinished = [r.request_id for r in requests if not r.ready.is_set()]
+            unfinished = [r.request_id for r in requests if not r.done.is_set()]
             raise TimeoutError(f"requests did not finish in time: {unfinished}")
         time.sleep(0.002)
     for request in requests:

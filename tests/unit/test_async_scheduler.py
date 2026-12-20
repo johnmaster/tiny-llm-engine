@@ -298,7 +298,7 @@ class AsyncSchedulerTest(TestCase):
         self.assertTrue(engine.step())
         self.assertEqual(req2.status, RequestStatus.FINISHED)
         self.assertEqual(req2.output_tokens, [77])
-        self.assertTrue(req2.ready.is_set())
+        self.assertTrue(req2.done.is_set())
         self.assertEqual(engine.stats()["waiting"], 0)
 
         while engine.step():
@@ -352,11 +352,11 @@ class AsyncSchedulerTest(TestCase):
         self.assertTrue(engine.step())  # launches Step 1
         engine.cancel(req)
         self.assertEqual(req.status, RequestStatus.CANCELLED)
-        self.assertFalse(req.ready.is_set())
+        self.assertFalse(req.done.is_set())
 
         while engine.step():
             pass
-        self.assertTrue(req.ready.is_set())
+        self.assertTrue(req.done.is_set())
         self.assertEqual(req.status, RequestStatus.CANCELLED)
         self.assertEqual(backend.kv_cache.manager.free_blocks, 4)
 
@@ -487,7 +487,7 @@ class AsyncSchedulerTest(TestCase):
             pass
 
         self.assertEqual(req.status, RequestStatus.FAILED)
-        self.assertTrue(req.ready.is_set())
+        self.assertTrue(req.done.is_set())
         self.assertEqual(backend.kv_cache.manager.free_blocks, 4)
         with self.assertRaisesRegex(RuntimeError, "backend unavailable"):
             engine._scheduler.add_request("z", max_tokens=1)
@@ -503,7 +503,7 @@ class AsyncSchedulerTest(TestCase):
         engine.shutdown()
         self.assertEqual(len(engine._batch_queue), 0)
         self.assertEqual(req.status, RequestStatus.CANCELLED)
-        self.assertTrue(req.ready.is_set())
+        self.assertTrue(req.done.is_set())
         self.assertEqual(backend.kv_cache.manager.free_blocks, 4)
 
     def test_sync_only_backend_falls_back_to_sync_scheduler(self):

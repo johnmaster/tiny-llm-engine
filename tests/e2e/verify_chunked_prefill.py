@@ -153,9 +153,9 @@ def main() -> int:
             finish_deadline = time.monotonic() + args.timeout
             while long_finished_at is None or short_finished_at is None:
                 now = time.perf_counter()
-                if long_finished_at is None and long_request.ready.is_set():
+                if long_finished_at is None and long_request.done.is_set():
                     long_finished_at = now
-                if short_finished_at is None and short_request.ready.is_set():
+                if short_finished_at is None and short_request.done.is_set():
                     short_finished_at = now
                 if long_finished_at is not None and short_finished_at is not None:
                     break

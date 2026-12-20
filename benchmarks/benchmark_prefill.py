@@ -60,7 +60,7 @@ def run_trial(backend: TorchCausalLMBackend, prompts: list[str], *, prefill_back
         warmup_deadline = time.monotonic() + timeout
         for request in warmups:
             remaining = warmup_deadline - time.monotonic()
-            if remaining <= 0 or not request.ready.wait(remaining):
+            if remaining <= 0 or not request.done.wait(remaining):
                 raise TimeoutError("benchmark batch warmup did not finish")
             if request.status != RequestStatus.FINISHED:
                 raise RuntimeError(
@@ -83,7 +83,7 @@ def run_trial(backend: TorchCausalLMBackend, prompts: list[str], *, prefill_back
         token_times: list[list[float]] = [[] for _ in requests]
         seen_tokens = [0] * len(requests)
         deadline = started + timeout
-        while not all(req.ready.is_set() for req in requests):
+        while not all(req.done.is_set() for req in requests):
             now = time.perf_counter()
             for index, req in enumerate(requests):
                 count = len(req.output_tokens)
@@ -91,7 +91,7 @@ def run_trial(backend: TorchCausalLMBackend, prompts: list[str], *, prefill_back
                     token_times[index].extend([now] * (count - seen_tokens[index]))
                     seen_tokens[index] = count
             if now >= deadline:
-                unfinished = [req.request_id for req in requests if not req.ready.is_set()]
+                unfinished = [req.request_id for req in requests if not req.done.is_set()]
                 raise TimeoutError(f"benchmark requests did not finish: {unfinished}")
             time.sleep(0.002)
         finished_at = time.perf_counter()

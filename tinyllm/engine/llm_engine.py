@@ -135,7 +135,7 @@ class LLMEngine:
 
     def wait(self, req: Request, timeout: float | None = None) -> bool:
         """Wait until a submitted request reaches a terminal state."""
-        return req.ready.wait(timeout)
+        return req.done.wait(timeout)
 
     def cancel(self, req: Request) -> None:
         """Cancel a request submitted to this engine."""

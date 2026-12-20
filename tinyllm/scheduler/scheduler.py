@@ -464,7 +464,7 @@ class Scheduler:
                 if req.status in (RequestStatus.FINISHED, RequestStatus.FAILED):
                     continue
                 if req.status == RequestStatus.CANCELLED:
-                    if req.num_in_flight_tokens == 0 and not req.ready.is_set():
+                    if req.num_in_flight_tokens == 0 and not req.done.is_set():
                         self._cancel_request(req, req.error)
                     continue
 
@@ -481,7 +481,7 @@ class Scheduler:
                             pass
                         req.status = RequestStatus.FAILED
                         req.error = str(exc)
-                        req.ready.set()
+                        req.done.set()
                     else:
                         self._fail_requests([req], exc)
                     continue
@@ -727,7 +727,7 @@ class Scheduler:
             if (
                 req.status == RequestStatus.CANCELLED
                 and req.num_in_flight_tokens == 0
-                and not req.ready.is_set()
+                and not req.done.is_set()
             ):
                 self._cancel_request(req, req.error)
         self._running = [req for req in self._running if req.status == RequestStatus.RUNNING]
@@ -967,7 +967,7 @@ class Scheduler:
             for req in self._waiting:
                 req.status = RequestStatus.FAILED
                 req.error = self._backend_error
-                req.ready.set()
+                req.done.set()
             self._waiting.clear()
 
     def _max_request_blocks(self, req: Request) -> int:
@@ -1001,7 +1001,7 @@ class Scheduler:
             except Exception as exc:
                 req.status = RequestStatus.FAILED
                 req.error = str(exc)
-                req.ready.set()
+                req.done.set()
                 self._waiting.remove(req)
                 continue
             if allocation is None:
@@ -1124,7 +1124,7 @@ class Scheduler:
         except Exception as exc:
             req.error = f"KV cache cleanup failed: {exc}"
         finally:
-            req.ready.set()
+            req.done.set()
 
     def _release_request_state(self, req: Request) -> None:
         """Release scheduler-owned KV block tables for this request."""
@@ -1172,7 +1172,7 @@ class Scheduler:
             cleanup_error = f"KV cache cleanup failed: {exc}"
             req.error = f"{req.error}; {cleanup_error}" if req.error else cleanup_error
         finally:
-            req.ready.set()
+            req.done.set()
 
     def _fail_requests(self, requests: list[Request], error: Exception) -> None:
         """Release affected requests, record the error, and signal their waiters.
@@ -1193,7 +1193,7 @@ class Scheduler:
                     req.error = str(error)
                 if req.status == RequestStatus.RUNNING:
                     req.status = RequestStatus.FAILED
-                req.ready.set()
+                req.done.set()
 
     def cancel(self, req: Request) -> None:
         """Cancel queued work immediately or mark active work for deferred cleanup."""

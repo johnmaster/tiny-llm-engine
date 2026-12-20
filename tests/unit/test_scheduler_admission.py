@@ -633,7 +633,7 @@ class SchedulerAdmissionTest(TestCase):
             scheduler.step()
 
         self.assertEqual((first.status, victim.status), ("finished", "cancelled"))
-        self.assertTrue(victim.ready.is_set())
+        self.assertTrue(victim.done.is_set())
         self.assertEqual(scheduler.stats()["waiting"], 0)
 
     def test_priority_admission_uses_arrival_order_for_equal_priorities(self):
@@ -708,7 +708,7 @@ class SchedulerAdmissionTest(TestCase):
             self.assertEqual(second.status, "preempted")
             self.assertIsNone(second.block_table)
             self.assertTrue(released_table.released)
-            self.assertFalse(second.ready.is_set())
+            self.assertFalse(second.done.is_set())
 
             stats = scheduler.stats()
             self.assertEqual(stats["preemption_count"], 1)
@@ -877,7 +877,7 @@ class SchedulerAdmissionTest(TestCase):
         self.assertEqual([row.decode for row in execute.call_args.args[0]], [True, False])
         for req in (first, prefilling, queued):
             self.assertEqual(req.status, "failed")
-            self.assertTrue(req.ready.is_set())
+            self.assertTrue(req.done.is_set())
         with self.assertRaisesRegex(RuntimeError, "backend unavailable"):
             scheduler.add_request("d", max_tokens=1)
         self.assertEqual(backend.kv_cache.manager.free_blocks, 3)
