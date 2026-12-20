@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from torch.nn import functional as F
 
-from ..cuda_kernels import CUDA_FLOAT_DTYPES
+from tinyllm.ops.cuda_kernels import CUDA_FLOAT_DTYPES
 
 
 def silu_and_mul(gate_up: torch.Tensor) -> torch.Tensor:

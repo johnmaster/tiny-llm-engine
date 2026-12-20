@@ -7,7 +7,7 @@ from itertools import accumulate
 from types import MethodType
 from typing import TYPE_CHECKING, Any
 
-from ...attention.triton_paged import (
+from tinyllm.attention.triton_paged import (
     paged_decode_attention,
     paged_packed_attention,
     paged_prefill_attention,
@@ -15,8 +15,8 @@ from ...attention.triton_paged import (
 )
 
 if TYPE_CHECKING:
-    from ...kv_cache import BlockTable, PagedKVTensorStore
-    from .backend import TorchCausalLMBackend
+    from tinyllm.kv_cache import BlockTable, PagedKVTensorStore
+    from tinyllm.model_executor.torch_backend.backend import TorchCausalLMBackend
 
 
 # Receives the batch context, layer index, query, kernel output, and attention scale.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from ..cuda_kernels import CUDA_FLOAT_DTYPES
+from tinyllm.ops.cuda_kernels import CUDA_FLOAT_DTYPES
 
 
 def rotary_cos_sin(

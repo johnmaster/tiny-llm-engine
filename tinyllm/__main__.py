@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import argparse
 
-from .config import PREFILL_BACKENDS, SCHEDULING_POLICIES, EngineConfig
-from .engine import LLMEngine
-from .model_executor import ModelBackend
+from tinyllm.config import PREFILL_BACKENDS, SCHEDULING_POLICIES, EngineConfig
+from tinyllm.engine import LLMEngine
+from tinyllm.model_executor import ModelBackend
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -136,7 +136,7 @@ def _engine_config(args: argparse.Namespace) -> EngineConfig:
 
 
 def _create_backend(args: argparse.Namespace, config: EngineConfig) -> ModelBackend:
-    from .model_executor.torch_backend import TorchCausalLMBackend
+    from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
     backend = TorchCausalLMBackend(
         args.model,

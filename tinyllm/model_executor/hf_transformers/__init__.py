@@ -1,5 +1,5 @@
 """Legacy Hugging Face backend imports."""
 
-from .backend import HuggingFaceBackend, TorchCausalLMBackend
+from tinyllm.model_executor.hf_transformers.backend import HuggingFaceBackend, TorchCausalLMBackend
 
 __all__ = ["HuggingFaceBackend", "TorchCausalLMBackend"]

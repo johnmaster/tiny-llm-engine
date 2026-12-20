@@ -7,14 +7,14 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from ...attention.triton_paged import choose_decode_num_kv_splits
-from .paged_forward import decode_tokens, required_page_count
-from .piecewise_graph import piecewise_bucket_sizes
+from tinyllm.attention.triton_paged import choose_decode_num_kv_splits
+from tinyllm.model_executor.torch_backend.paged_forward import decode_tokens, required_page_count
+from tinyllm.model_executor.torch_backend.piecewise_graph import piecewise_bucket_sizes
 
 if TYPE_CHECKING:
-    from ...kv_cache import BlockTable
-    from .backend import TorchCausalLMBackend
-    from .input_batch import GPUInputBatch
+    from tinyllm.kv_cache import BlockTable
+    from tinyllm.model_executor.torch_backend.backend import TorchCausalLMBackend
+    from tinyllm.model_executor.torch_backend.input_batch import GPUInputBatch
 
 logger = logging.getLogger(__name__)
 

@@ -14,20 +14,20 @@ from itertools import accumulate, chain
 from numbers import Integral
 from typing import Any
 
-from ...kv_cache import BlockTable, PagedKVTensorStore
-from ...kv_cache.cuda_vmm import CudaVMMOutOfMemory
-from ..adapters import resolve_model_adapter
-from ..interfaces import (
+from tinyllm.kv_cache import BlockTable, PagedKVTensorStore
+from tinyllm.kv_cache.cuda_vmm import CudaVMMOutOfMemory
+from tinyllm.model_executor.adapters import resolve_model_adapter
+from tinyllm.model_executor.interfaces import (
     BackendBatchOutOfMemory,
     BackendFatalError,
     RequestBatchError,
     ScheduledRequestInput,
     is_eos_token,
 )
-from . import paged_forward
-from .decode_graph import PagedDecodeGraph
-from .input_batch import GPUInputBatch
-from .piecewise_graph import PiecewisePackedGraph
+from tinyllm.model_executor.torch_backend import paged_forward
+from tinyllm.model_executor.torch_backend.decode_graph import PagedDecodeGraph
+from tinyllm.model_executor.torch_backend.input_batch import GPUInputBatch
+from tinyllm.model_executor.torch_backend.piecewise_graph import PiecewisePackedGraph
 
 logger = logging.getLogger(__name__)
 
@@ -228,7 +228,7 @@ class TorchCausalLMBackend:
         self.model_adapter = resolve_model_adapter(text_config)
         self._supports_packed_forward = False
         if self.model_adapter is not None and self.model_adapter.name == "qwen3":
-            from ..models.qwen3 import Qwen3ForCausalLM
+            from tinyllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 
             self._supports_packed_forward = isinstance(self.model, Qwen3ForCausalLM)
         self.paged_prefill_block_m = paged_prefill_block_m
@@ -403,7 +403,7 @@ class TorchCausalLMBackend:
             return
 
         if self.device.type == "cuda":
-            from ...ops.cuda_kernels import load_cuda_kernels
+            from tinyllm.ops.cuda_kernels import load_cuda_kernels
 
             load_cuda_kernels()
         paged_forward.install_paged_attention(self)
@@ -411,8 +411,8 @@ class TorchCausalLMBackend:
     def _make_decode_graph(self, max_pages: int, max_batch_size: int) -> PagedDecodeGraph | None:
         """Limit capture to the CUDA decode path with the native Qwen3 RoPE."""
         if self.device.type == "cuda" and self._paged_decode_enabled:
-            from ...attention.triton_paged import triton
-            from ..models.qwen3 import Qwen3ForCausalLM, RotaryEmbedding
+            from tinyllm.attention.triton_paged import triton
+            from tinyllm.model_executor.models.qwen3 import Qwen3ForCausalLM, RotaryEmbedding
 
             if (
                 isinstance(self.model, Qwen3ForCausalLM)
@@ -430,8 +430,8 @@ class TorchCausalLMBackend:
     def _make_piecewise_graph(self, max_tokens: int) -> PiecewisePackedGraph | None:
         """Limit piecewise capture to packed native Qwen3 on CUDA with default RoPE."""
         if self.device.type == "cuda" and self._paged_decode_enabled:
-            from ...attention.triton_paged import triton
-            from ..models.qwen3 import Qwen3ForCausalLM, RotaryEmbedding
+            from tinyllm.attention.triton_paged import triton
+            from tinyllm.model_executor.models.qwen3 import Qwen3ForCausalLM, RotaryEmbedding
 
             if (
                 isinstance(self.model, Qwen3ForCausalLM)
@@ -507,14 +507,14 @@ class TorchCausalLMBackend:
         self, model_name_or_path: str, config: Any, dtype: Any, attention_backend: str
     ) -> Any:
         if _supports_native_qwen3(config):
-            from ..safetensors_checkpoint import SafetensorsCheckpoint
+            from tinyllm.model_executor.safetensors_checkpoint import SafetensorsCheckpoint
 
             checkpoint = SafetensorsCheckpoint.find(
                 model_name_or_path,
                 getattr(config, "_commit_hash", None),
             )
             if checkpoint is not None:
-                from ..models.qwen3 import load_qwen3
+                from tinyllm.model_executor.models.qwen3 import load_qwen3
 
                 return load_qwen3(config, checkpoint, self.device, dtype, attention_backend)
 

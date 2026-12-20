@@ -1,6 +1,6 @@
 """Expose the original HuggingFaceBackend name for the PyTorch backend."""
 
-from ..torch_backend import TorchCausalLMBackend
+from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
 HuggingFaceBackend = TorchCausalLMBackend
 

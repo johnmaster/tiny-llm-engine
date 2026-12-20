@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from ..core import Request
-from ..kv_cache import BlockTable
-from ..model_executor.interfaces import ScheduledRequestInput
+from tinyllm.core import Request
+from tinyllm.kv_cache import BlockTable
+from tinyllm.model_executor.interfaces import ScheduledRequestInput
 
 
 @dataclass(frozen=True)

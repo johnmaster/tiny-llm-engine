@@ -12,7 +12,7 @@ from collections.abc import Iterable, Sequence
 from itertools import islice
 from threading import RLock
 
-from .interfaces import BlockId, BlockTable, CopyBlock
+from tinyllm.kv_cache.interfaces import BlockId, BlockTable, CopyBlock
 
 
 class KVCacheOutOfBlocks(RuntimeError):

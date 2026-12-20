@@ -8,10 +8,10 @@ from itertools import count, islice
 from threading import RLock
 from typing import Any
 
-from ..config import EngineConfig
-from ..core import Request, RequestStatus
-from ..kv_cache import ExactPrefixCache, KVCacheOutOfBlocks, PrefixMatch
-from ..model_executor.interfaces import (
+from tinyllm.config import EngineConfig
+from tinyllm.core import Request, RequestStatus
+from tinyllm.kv_cache import ExactPrefixCache, KVCacheOutOfBlocks, PrefixMatch
+from tinyllm.model_executor.interfaces import (
     PLACEHOLDER_TOKEN_ID,
     AsyncBatchOutput,
     BackendBatchOutOfMemory,
@@ -21,7 +21,7 @@ from ..model_executor.interfaces import (
     ScheduledRequestInput,
     is_eos_token,
 )
-from .output import SchedulerOutput, SlotAllocationRecord
+from tinyllm.scheduler.output import SchedulerOutput, SlotAllocationRecord
 
 
 _PREFILL_SUCCESSES_BEFORE_GROWTH = 3

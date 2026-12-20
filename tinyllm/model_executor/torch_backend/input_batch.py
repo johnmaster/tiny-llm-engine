@@ -6,7 +6,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
-from ..interfaces import ScheduledRequestInput
+from tinyllm.model_executor.interfaces import ScheduledRequestInput
 
 
 class CpuGpuBuffer:

@@ -8,11 +8,11 @@ from itertools import count
 from threading import Event
 from typing import TYPE_CHECKING
 
-from .request_status import RequestStatus
+from tinyllm.core.request_status import RequestStatus
 
 if TYPE_CHECKING:
-    from ..kv_cache.interfaces import BlockTable
-    from ..kv_cache.prefix_cache import PrefixMatch
+    from tinyllm.kv_cache.interfaces import BlockTable
+    from tinyllm.kv_cache.prefix_cache import PrefixMatch
 
 _request_ids = count(1)
 

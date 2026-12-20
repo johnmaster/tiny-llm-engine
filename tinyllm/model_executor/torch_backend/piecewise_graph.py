@@ -15,10 +15,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from .paged_forward import _packed_attention_forward
+from tinyllm.model_executor.torch_backend.paged_forward import _packed_attention_forward
 
 if TYPE_CHECKING:
-    from .backend import TorchCausalLMBackend
+    from tinyllm.model_executor.torch_backend.backend import TorchCausalLMBackend
 
 logger = logging.getLogger(__name__)
 

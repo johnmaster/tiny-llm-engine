@@ -7,9 +7,9 @@ from collections.abc import Iterator, Sequence
 from contextlib import ExitStack
 from typing import Any
 
-from .block_manager import PagedKVCacheManager
-from .cuda_vmm import CudaVirtualBuffer, probe_cuda_vmm
-from .interfaces import BlockId, BlockTable
+from tinyllm.kv_cache.block_manager import PagedKVCacheManager
+from tinyllm.kv_cache.cuda_vmm import CudaVirtualBuffer, probe_cuda_vmm
+from tinyllm.kv_cache.interfaces import BlockId, BlockTable
 
 logger = logging.getLogger(__name__)
 

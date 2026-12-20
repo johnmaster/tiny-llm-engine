@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections import deque
 from threading import Event, RLock, Thread, current_thread
 
-from ..config import EngineConfig
-from ..core import Request, RequestStatus
-from ..model_executor.interfaces import AsyncBatchOutput, ModelBackend
-from ..scheduler import AsyncScheduler, Scheduler, SchedulerOutput
+from tinyllm.config import EngineConfig
+from tinyllm.core import Request, RequestStatus
+from tinyllm.model_executor.interfaces import AsyncBatchOutput, ModelBackend
+from tinyllm.scheduler import AsyncScheduler, Scheduler, SchedulerOutput
 
 
 _SCHEDULER_POLL_INTERVAL = 0.001

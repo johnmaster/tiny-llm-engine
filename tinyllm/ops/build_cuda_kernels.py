@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 from torch.utils.cpp_extension import CUDA_HOME, is_ninja_available, load
 
-from .cuda_kernels import CUDA_EXTENSION_NAME, cuda_library_path
+from tinyllm.ops.cuda_kernels import CUDA_EXTENSION_NAME, cuda_library_path
 
 
 def _find_cuda_sources() -> list[Path]:

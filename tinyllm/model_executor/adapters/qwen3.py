@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .base import ModelAdapter
+from tinyllm.model_executor.adapters.base import ModelAdapter
 
 
 class Qwen3Adapter(ModelAdapter):
@@ -23,7 +23,7 @@ class Qwen3Adapter(ModelAdapter):
     def project_qkv(
         self, backend: Any, module: Any, hidden_states: Any, kwargs: dict[str, Any]
     ) -> tuple[Any, Any, Any]:
-        from ..models.qwen3 import Qwen3Attention, prepare_qwen3_qkv
+        from tinyllm.model_executor.models.qwen3 import Qwen3Attention, prepare_qwen3_qkv
 
         position_embeddings = kwargs.get("position_embeddings")
         if position_embeddings is None:

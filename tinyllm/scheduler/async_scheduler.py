@@ -7,10 +7,10 @@ is still executing on the device.
 
 from __future__ import annotations
 
-from ..core import Request, RequestStatus
-from ..model_executor.interfaces import ScheduledRequestInput
-from .output import SchedulerOutput
-from .scheduler import Scheduler
+from tinyllm.core import Request, RequestStatus
+from tinyllm.model_executor.interfaces import ScheduledRequestInput
+from tinyllm.scheduler.output import SchedulerOutput
+from tinyllm.scheduler.scheduler import Scheduler
 
 
 class AsyncScheduler(Scheduler):

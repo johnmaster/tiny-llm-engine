@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from .base import ModelAdapter
-from .qwen3 import Qwen3Adapter
+from tinyllm.model_executor.adapters.base import ModelAdapter
+from tinyllm.model_executor.adapters.qwen3 import Qwen3Adapter
 
 _ADAPTERS: list[type[ModelAdapter]] = [Qwen3Adapter]
 

@@ -11,16 +11,16 @@ from transformers import DynamicCache
 from transformers.activations import ACT2FN
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from ...attention.flash_attention4 import (
+from tinyllm.attention.flash_attention4 import (
     FlashAttention4Layout,
     flash_attention4,
     load_flash_attention4,
 )
-from ...ops.activation.silu_and_mul import silu_and_mul
-from ...ops.cuda_kernels import load_cuda_kernels
-from ...ops.normalization.rms_norm import fused_add_rms_norm, rms_norm
-from ...ops.position_encoding.rotary import apply_rotary, rotary_cos_sin
-from ..safetensors_checkpoint import SafetensorsCheckpoint
+from tinyllm.ops.activation.silu_and_mul import silu_and_mul
+from tinyllm.ops.cuda_kernels import load_cuda_kernels
+from tinyllm.ops.normalization.rms_norm import fused_add_rms_norm, rms_norm
+from tinyllm.ops.position_encoding.rotary import apply_rotary, rotary_cos_sin
+from tinyllm.model_executor.safetensors_checkpoint import SafetensorsCheckpoint
 
 
 class RMSNorm(nn.Module):

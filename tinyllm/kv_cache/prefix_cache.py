@@ -8,8 +8,8 @@ from hashlib import blake2b
 from itertools import islice
 from struct import pack
 
-from .block_manager import PagedKVCacheManager
-from .interfaces import BlockId, BlockTable
+from tinyllm.kv_cache.block_manager import PagedKVCacheManager
+from tinyllm.kv_cache.interfaces import BlockId, BlockTable
 
 
 _HASH_SEED = b"tinyllm-prefix-v1"
