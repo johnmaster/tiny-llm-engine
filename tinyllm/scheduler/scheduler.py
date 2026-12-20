@@ -324,7 +324,7 @@ class Scheduler:
             self._rollback_scheduled_row(req, row)
             self._rollback_allocation(req, scheduler_output.allocations.get(req.request_id))
 
-    def _on_batch_launched(
+    def _count_launched_batch(
         self,
         requests: Sequence[Request],
         rows: Sequence[ScheduledRequestInput],
@@ -394,7 +394,7 @@ class Scheduler:
                 return None
 
             with self._lock:
-                self._on_batch_launched(
+                self._count_launched_batch(
                     scheduler_output.requests,
                     scheduler_output.rows,
                     resuming=scheduler_output.resuming,
@@ -535,7 +535,7 @@ class Scheduler:
             return
 
         with self._lock:
-            self._on_batch_launched(
+            self._count_launched_batch(
                 scheduler_output.requests,
                 scheduler_output.rows,
                 resuming=scheduler_output.resuming,
@@ -677,7 +677,7 @@ class Scheduler:
                 self._stop_backend(BackendFatalError("backend returned the wrong batch size"))
                 break
             with self._lock:
-                self._on_batch_launched(
+                self._count_launched_batch(
                     sub_batch, sub_rows, resuming=scheduler_output.resuming
                 )
             self.update_from_output(sub_output, outputs)
