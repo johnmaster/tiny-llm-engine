@@ -30,7 +30,7 @@ class Request:
     num_computed_tokens: int = 0
     num_output_placeholders: int = 0
     num_in_flight_tokens: int = 0
-    num_stale_output_tokens: int = 0
+    num_preempted_in_flight_tokens: int = 0
     prefill_chunks: int = 0
     released_block_ids: list[int] = field(default_factory=list)
     prefix_match: PrefixMatch | None = field(default=None, repr=False)

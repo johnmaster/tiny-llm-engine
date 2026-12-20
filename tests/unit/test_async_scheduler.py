@@ -262,7 +262,7 @@ class AsyncSchedulerTest(TestCase):
         self.assertTrue(engine.step())
         self.assertEqual(req2.status, RequestStatus.PREEMPTED)
         self.assertEqual(req2.num_output_placeholders, 0)
-        self.assertEqual(req2.num_stale_output_tokens, 0)
+        self.assertEqual(req2.num_preempted_in_flight_tokens, 0)
         # Step 1's valid sampled token was still preserved on req2!
         self.assertEqual(len(req2.output_tokens), 1)
         self.assertEqual(engine.stats()["preemption_count"], 1)

@@ -434,8 +434,8 @@ class Scheduler:
             for req, row in zip(scheduler_output.requests, scheduler_output.rows):
                 count = len(row.tokens)
                 req.num_in_flight_tokens = max(0, req.num_in_flight_tokens - count)
-                if req.num_stale_output_tokens > 0:
-                    req.num_stale_output_tokens = max(0, req.num_stale_output_tokens - count)
+                if req.num_preempted_in_flight_tokens > 0:
+                    req.num_preempted_in_flight_tokens = max(0, req.num_preempted_in_flight_tokens - count)
                 elif row.sample and req.num_output_placeholders > 0:
                     req.num_output_placeholders = max(0, req.num_output_placeholders - 1)
 
@@ -456,10 +456,10 @@ class Scheduler:
                 count = len(row.tokens)
                 req.num_in_flight_tokens = max(0, req.num_in_flight_tokens - count)
                 output_is_stale = False
-                if req.num_stale_output_tokens > 0:
+                if req.num_preempted_in_flight_tokens > 0:
                     output_is_stale = True
-                    req.num_stale_output_tokens -= count
-                    assert req.num_stale_output_tokens >= 0
+                    req.num_preempted_in_flight_tokens -= count
+                    assert req.num_preempted_in_flight_tokens >= 0
 
                 if req.status in (RequestStatus.FINISHED, RequestStatus.FAILED):
                     continue
@@ -837,7 +837,7 @@ class Scheduler:
         req._prefill_chunk_limit = None
         req._prefill_full_chunk_streak = 0
         req._sync_block_table = False
-        req.num_stale_output_tokens = req.num_in_flight_tokens
+        req.num_preempted_in_flight_tokens = req.num_in_flight_tokens
         req.num_output_placeholders = 0
         req.status = status
         return True
