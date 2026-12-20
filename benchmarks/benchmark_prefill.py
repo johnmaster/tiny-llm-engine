@@ -9,7 +9,7 @@ import time
 
 from tinyllm.config import EngineConfig
 from tinyllm.core import RequestStatus
-from tinyllm.engine import Engine
+from tinyllm.engine import LLMEngine
 from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
 
@@ -42,7 +42,7 @@ def print_summary(name: str, trials: list[dict[str, object]]) -> None:
 def run_trial(backend: TorchCausalLMBackend, prompts: list[str], *, prefill_backend: str,
               max_tokens: int, max_model_len: int, token_budget: int,
               chunk_size: int, timeout: float) -> dict[str, object]:
-    engine = Engine(
+    engine = LLMEngine(
         backend,
         config=EngineConfig(
             max_num_seqs=len(prompts),

@@ -200,6 +200,3 @@ class LLMEngine:
         if req.status == RequestStatus.CANCELLED:
             raise RuntimeError(req.error or f"request {req.request_id} was cancelled")
         return req
-
-
-Engine = LLMEngine

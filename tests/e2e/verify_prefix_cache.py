@@ -5,7 +5,7 @@ import argparse
 import sys
 
 from tinyllm.config import EngineConfig
-from tinyllm.engine import Engine
+from tinyllm.engine import LLMEngine
 from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
 
@@ -13,8 +13,8 @@ def run_pair(backend: TorchCausalLMBackend, prompts: tuple[str, str], *,
              enable_prefix_caching: bool, max_tokens: int,
              max_model_len: int, max_num_seqs: int,
              max_cached_blocks: int,
-             prefill_backend: str) -> tuple[object, object, Engine]:
-    engine = Engine(
+             prefill_backend: str) -> tuple[object, object, LLMEngine]:
+    engine = LLMEngine(
         backend,
         config=EngineConfig(
             max_num_seqs=max_num_seqs,

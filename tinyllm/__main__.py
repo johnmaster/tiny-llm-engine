@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 
 from .config import PREFILL_BACKENDS, SCHEDULING_POLICIES, EngineConfig
-from .engine import Engine
+from .engine import LLMEngine
 from .model_executor import ModelBackend
 
 
@@ -156,7 +156,7 @@ def _create_backend(args: argparse.Namespace, config: EngineConfig) -> ModelBack
     return backend
 
 
-def _print_diagnostics(engine: Engine) -> None:
+def _print_diagnostics(engine: LLMEngine) -> None:
     backend = engine.backend
     attention_summary = getattr(backend, "attention_summary", None)
     if attention_summary is not None:
@@ -183,7 +183,7 @@ def main() -> None:
 
     config = _engine_config(args)
     backend = _create_backend(args, config)
-    engine = Engine(backend, config=config)
+    engine = LLMEngine(backend, config=config)
     try:
         req = engine.generate(args.prompt, args.max_tokens, priority=args.priority)
         _print_diagnostics(engine)

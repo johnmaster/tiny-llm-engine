@@ -8,7 +8,7 @@ from typing import Sequence
 
 from tinyllm.config import EngineConfig
 from tinyllm.core import RequestStatus
-from tinyllm.engine import Engine
+from tinyllm.engine import LLMEngine
 from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
 
@@ -92,7 +92,7 @@ def main() -> int:
         max_num_seqs=args.max_num_seqs,
         max_model_len=args.max_model_len,
     )
-    engine = Engine(
+    engine = LLMEngine(
         backend,
         config=EngineConfig(
             max_num_seqs=args.max_num_seqs,

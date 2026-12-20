@@ -8,7 +8,7 @@ import time
 
 from tinyllm.config import EngineConfig
 from tinyllm.core import RequestStatus
-from tinyllm.engine import Engine
+from tinyllm.engine import LLMEngine
 from tinyllm.model_executor.torch_backend import TorchCausalLMBackend
 
 
@@ -23,8 +23,8 @@ def wait_until(predicate, timeout: float, description: str) -> None:
 
 def make_engine(backend: TorchCausalLMBackend, *, max_model_len: int,
                 max_num_seqs: int, token_budget: int,
-                chunk_size: int, prefill_backend: str = "hf") -> Engine:
-    return Engine(
+                chunk_size: int, prefill_backend: str = "hf") -> LLMEngine:
+    return LLMEngine(
         backend,
         config=EngineConfig(
             max_num_seqs=max_num_seqs,
