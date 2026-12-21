@@ -387,10 +387,6 @@ class GPUInputBatch:
         )
 
     def add_request(self, req_id: str, block_ids: Sequence[int]) -> int:
-        if req_id in self.req_id_to_index:
-            idx = self.req_id_to_index[req_id]
-            self.block_table.add_row(block_ids, idx)
-            return idx
         # Reuse the smallest empty slot if present, otherwise append.
         idx = next((i for i, existing in enumerate(self._req_ids) if existing is None), None)
         if idx is None:
@@ -466,17 +462,14 @@ class GPUInputBatch:
             req_id = row.request_id
             if not req_id:
                 raise ValueError("persistent GPUInputBatch requires non-empty ScheduledRequestInput.request_id")
+            if row.block_table is None:
+                raise ValueError("persistent GPUInputBatch requires ScheduledRequestInput.block_table")
             if req_id not in self.req_id_to_index:
-                block_ids = (
-                    row.block_table.block_ids
-                    if row.block_table is not None
-                    else row.new_block_ids
-                )
-                cur_idx = self.add_request(req_id, block_ids)
+                cur_idx = self.add_request(req_id, row.block_table.block_ids)
             else:
                 cur_idx = self.req_id_to_index[req_id]
                 cur_count = self.block_table.num_blocks_per_row[cur_idx]
-                if row.block_table is not None and (
+                if (
                     row.resumed_from_preemption
                     or row.old_token_count == 0
                     or cur_count + len(row.new_block_ids) != row.block_table.num_blocks
@@ -484,11 +477,6 @@ class GPUInputBatch:
                     self.block_table.add_row(row.block_table.block_ids, cur_idx)
                 elif row.new_block_ids:
                     self.block_table.append_row(row.new_block_ids, cur_idx)
-                elif (
-                    row.block_table is not None
-                    and cur_count != row.block_table.num_blocks
-                ):
-                    self.block_table.add_row(row.block_table.block_ids, cur_idx)
             if cur_idx != target_idx:
                 self.swap_states(target_idx, cur_idx)
 
