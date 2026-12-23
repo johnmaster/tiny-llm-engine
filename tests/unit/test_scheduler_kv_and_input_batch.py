@@ -45,7 +45,7 @@ class _SchedulerManagedKVBackend(FakeBackend):
         self.cleared_idle_finished.append(ids)
         self.clear_prev_sampled(tuple(ids))
 
-    def execute_batch(self, rows, *, prefill_backend="packed", finished_req_ids=()):
+    def execute_batch(self, rows, *, finished_req_ids=()):
         self.seen_rows.append(list(rows))
         self.seen_finished.append(set(finished_req_ids))
         prev = self._prev_sampled_map()
@@ -68,11 +68,9 @@ class _SchedulerManagedKVBackend(FakeBackend):
                 outputs.append((None, False))
         return outputs
 
-    def execute_batch_async(self, rows, *, prefill_backend="packed", finished_req_ids=()):
+    def execute_batch_async(self, rows, *, finished_req_ids=()):
         return SyncBatchOutput(
-            self.execute_batch(
-                rows, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
-            )
+            self.execute_batch(rows, finished_req_ids=finished_req_ids)
         )
 
 
@@ -543,7 +541,7 @@ class GPUInputBatchTest(TestCase):
         original_exec = backend.execute_batch
         fail_once = {"triggered": False}
 
-        def transactional_exec(rows, *, prefill_backend="packed", finished_req_ids=()):
+        def transactional_exec(rows, *, finished_req_ids=()):
             with input_batch.transaction(rows, finished_req_ids):
                 for idx, row in enumerate(rows):
                     self.assertEqual(
@@ -554,7 +552,7 @@ class GPUInputBatchTest(TestCase):
                     fail_once["triggered"] = True
                     raise BackendBatchOutOfMemory("mixed batch OOM")
                 return original_exec(
-                    rows, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
+                    rows, finished_req_ids=finished_req_ids
                 )
 
         backend.execute_batch = transactional_exec
@@ -647,7 +645,6 @@ class StartupMemoryProfilingTest(TestCase):
         backend.max_model_len = 4096
         backend.max_num_batched_tokens = 512
         backend.kv_block_size = 16
-        backend._supports_packed_forward = True
         backend._enable_piecewise_cuda_graph = True
         backend._enable_cuda_graph_decode = True
         cuda_ns = SimpleNamespace(
@@ -736,13 +733,11 @@ class StartupMemoryProfilingTest(TestCase):
         failed_once = {"done": False}
         pinned = []
 
-        def fail_two_row_decode_once(rows, *, prefill_backend="packed", finished_req_ids=()):
+        def fail_two_row_decode_once(rows, *, finished_req_ids=()):
             if not failed_once["done"] and len(rows) == 2:
                 failed_once["done"] = True
                 raise BackendBatchOutOfMemory("transient device OOM")
-            return orig_execute(
-                rows, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
-            )
+            return orig_execute(rows, finished_req_ids=finished_req_ids)
 
         def pin_free_blocks_on_rollback(output):
             orig_rollback(output)

@@ -20,19 +20,16 @@ class _BlockBackend(FakeBackend):
         super().__init__()
         self.kv_cache = SimpleNamespace(manager=PagedKVCacheManager(num_blocks, block_size=4))
 
-    def execute_batch(self, rows, *, prefill_backend="hf", finished_req_ids=()):
+    def execute_batch(self, rows, *, finished_req_ids=()):
         if any(row.decode for row in rows) and not all(row.decode for row in rows):
             results = self.prefill_chunk(
                 [row.tokens for row in rows], [row.block_table for row in rows],
                 [row.sample for row in rows],
-                prefill_backend=prefill_backend,
             )
             return [(token, False) for token in results]
-        return super().execute_batch(
-            rows, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
-        )
+        return super().execute_batch(rows, finished_req_ids=finished_req_ids)
 
-    def prefill_chunk(self, token_chunks, tables, final_chunks, *, prefill_backend="hf"):
+    def prefill_chunk(self, token_chunks, tables, final_chunks):
         return [1 if final else None for final in final_chunks]
 
     def decode_step(self, tokens, tables):
@@ -861,7 +858,7 @@ class SchedulerAdmissionTest(TestCase):
         chunks, tables, finals = prefill.call_args.args
         self.assertEqual(chunks, [list(b"abcd")])
         self.assertEqual(finals, [True])
-        self.assertEqual(prefill.call_args.kwargs, {"prefill_backend": "packed"})
+        self.assertEqual(prefill.call_args.kwargs, {})
         self.assertEqual(tables[0].token_count, 4)
         self.assertEqual(request.status, "finished")
 

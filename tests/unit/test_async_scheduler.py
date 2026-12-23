@@ -68,7 +68,7 @@ class _AsyncBlockBackend(FakeBackend):
             return self._next_token_fn(tokens, table)
         return (int(tokens[-1]) + 1) % 250 + 1
 
-    def execute_batch(self, rows, *, prefill_backend="packed", finished_req_ids=()):
+    def execute_batch(self, rows, *, finished_req_ids=()):
         self.clear_prev_sampled(tuple(finished_req_ids))
         results = []
         for row in rows:
@@ -82,7 +82,7 @@ class _AsyncBlockBackend(FakeBackend):
             results.append((token, done))
         return results
 
-    def execute_batch_async(self, rows, *, prefill_backend="packed", finished_req_ids=()):
+    def execute_batch_async(self, rows, *, finished_req_ids=()):
         self._launch_seq += 1
         seq = self._launch_seq
         self.events.append(("launch", seq))
@@ -100,9 +100,7 @@ class _AsyncBlockBackend(FakeBackend):
                 )
             else:
                 resolved.append(row)
-        outputs = self.execute_batch(
-            resolved, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
-        )
+        outputs = self.execute_batch(resolved, finished_req_ids=finished_req_ids)
         for row, (token, _) in zip(rows, outputs):
             if row.request_id and token is not None:
                 prev_tokens[row.request_id] = token
@@ -120,7 +118,7 @@ class _SyncOnlyBackend:
     def decode(self, tokens: Sequence[int]) -> str:
         return bytes(tokens).decode("utf-8", errors="replace")
 
-    def execute_batch(self, rows, *, prefill_backend="packed", finished_req_ids=()):
+    def execute_batch(self, rows, *, finished_req_ids=()):
         return [(ord("X") if row.sample else None, False) for row in rows]
 
 

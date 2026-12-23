@@ -57,7 +57,6 @@ class FakeBackend:
         self,
         rows: Sequence[ScheduledRequestInput],
         *,
-        prefill_backend: str = "packed",
         finished_req_ids: Iterable[str] = (),
     ) -> AsyncBatchOutput:
         """Resolve placeholder decode tokens from cached previous outputs."""
@@ -75,9 +74,7 @@ class FakeBackend:
                 )
             else:
                 resolved.append(row)
-        outputs = self.execute_batch(
-            resolved, prefill_backend=prefill_backend, finished_req_ids=finished_req_ids
-        )
+        outputs = self.execute_batch(resolved, finished_req_ids=finished_req_ids)
         for row, (token, _) in zip(rows, outputs):
             if row.request_id and token is not None:
                 prev_tokens[row.request_id] = token
@@ -87,7 +84,6 @@ class FakeBackend:
         self,
         rows: Sequence[ScheduledRequestInput],
         *,
-        prefill_backend: str = "packed",
         finished_req_ids: Iterable[str] = (),
     ) -> list[tuple[int | None, bool]]:
         cursors = self._decode_cursor_map()
@@ -107,7 +103,6 @@ class FakeBackend:
                 [row.tokens for row in rows],
                 [row.block_table for row in rows],
                 [row.sample for row in rows],
-                prefill_backend=prefill_backend,
             )
             for row, token in zip(rows, results):
                 if token is not None and row.request_id:
@@ -133,8 +128,6 @@ class FakeBackend:
         token_chunks: Sequence[Sequence[int]],
         tables: Sequence[BlockTable | None],
         final_chunks: Sequence[bool],
-        *,
-        prefill_backend: str = "hf",
     ) -> list[int | None]:
         return [self._prefill_token(final) for final in final_chunks]
 

@@ -82,7 +82,6 @@ class ModelBackend(Protocol):
         self,
         rows: Sequence[ScheduledRequestInput],
         *,
-        prefill_backend: str = "packed",
         finished_req_ids: Iterable[str] = (),
     ) -> list[tuple[int | None, bool]]:
         """Return ``(sampled_token, done)`` for each scheduled row."""

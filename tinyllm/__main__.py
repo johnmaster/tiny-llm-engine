@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 
-from tinyllm.config import PREFILL_BACKENDS, SCHEDULING_POLICIES, EngineConfig
+from tinyllm.config import SCHEDULING_POLICIES, EngineConfig
 from tinyllm.engine import LLMEngine
 from tinyllm.model_executor import ModelBackend
 
@@ -60,12 +60,6 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=EngineConfig.prefill_chunk_size,
         help="maximum prompt tokens processed per sequence per iteration",
-    )
-    parser.add_argument(
-        "--prefill-backend",
-        choices=PREFILL_BACKENDS,
-        default=EngineConfig.prefill_backend,
-        help="use packed native Qwen3, HF dense, or padded Triton paged prefill",
     )
     prefix_caching = parser.add_mutually_exclusive_group()
     prefix_caching.add_argument(
@@ -128,7 +122,6 @@ def _engine_config(args: argparse.Namespace) -> EngineConfig:
         cache_aware_admission_threshold=args.cache_aware_admission_threshold,
         kv_admission_watermark_blocks=args.kv_admission_watermark_blocks,
         prefill_chunk_size=args.prefill_chunk_size,
-        prefill_backend=args.prefill_backend,
         enable_prefix_caching=args.enable_prefix_caching,
         max_prefix_cache_blocks=args.max_prefix_cache_blocks,
         gpu_memory_utilization=args.gpu_memory_utilization,
@@ -168,7 +161,7 @@ def _print_diagnostics(engine: LLMEngine) -> None:
         print(kv_cache_summary())
 
     stats = engine.stats()
-    scheduler_keys = ("max_num_batched_tokens", "prefill_chunk_size", "prefill_backend")
+    scheduler_keys = ("max_num_batched_tokens", "prefill_chunk_size")
     print("Scheduler:", {key: stats[key] for key in scheduler_keys})
     prefix_stats = stats.get("prefix_cache")
     if prefix_stats is not None:

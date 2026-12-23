@@ -133,7 +133,7 @@ class Qwen3CheckpointTest(TestCase):
             self._alloc_row(backend, [2, 3, 4, 5], sample=True, decode=False, request_id="r0"),
             self._alloc_row(backend, [6, 7, 8], sample=True, decode=False, request_id="r1"),
         ]
-        prefill = backend.execute_batch(rows, prefill_backend="hf")
+        prefill = backend.execute_batch(rows)
         try:
             self.assertEqual([token for token, _ in prefill],
                              expected.logits[[0, 1], [3, 2]].argmax(dim=-1).tolist())
@@ -172,7 +172,7 @@ class Qwen3CheckpointTest(TestCase):
                 backend.kv_cache.layer_pages(layer_idx, required_blocks=1)
 
         row = self._alloc_row(backend, [2, 3], sample=True, decode=False, request_id="r0")
-        backend.execute_batch([row], prefill_backend="hf")
+        backend.execute_batch([row])
         backend.kv_cache.release(row.block_table)
 
     @torch.inference_mode()
@@ -184,7 +184,7 @@ class Qwen3CheckpointTest(TestCase):
         short_row = self._alloc_row(backend, short, sample=True, decode=False, request_id="short")
         short_table = short_row.block_table
         self.addCleanup(backend.kv_cache.release, short_table)
-        [(sampled, _)] = backend.execute_batch([short_row], prefill_backend="hf")
+        [(sampled, _)] = backend.execute_batch([short_row])
 
         rows = [
             self._alloc_row(
@@ -247,15 +247,16 @@ class Qwen3CheckpointTest(TestCase):
         tables = [row.block_table for row in prefill_rows]
         for table in tables:
             self.addCleanup(backend.kv_cache.release, table)
-        backend.execute_batch(prefill_rows, prefill_backend="hf")
+        backend.execute_batch(prefill_rows)
         decode_rows = [
             self._alloc_row(backend, [2], tables[0], sample=True, decode=True, request_id="r0"),
             self._alloc_row(backend, [2], tables[1], sample=True, decode=True, request_id="r1"),
         ]
-        with patch.object(
-            backend, "_decode_step_paged_tensor", return_value=torch.tensor([3, 4])
-        ):
-            decoded = backend.execute_batch(decode_rows, prefill_backend="hf")
+        logits = torch.zeros((2, backend._vocab_size))
+        logits[0, 3] = 1.0
+        logits[1, 4] = 1.0
+        with patch.object(backend, "model", return_value=SimpleNamespace(logits=logits)):
+            decoded = backend.execute_batch(decode_rows)
         self.assertEqual(decoded, [(3, True), (4, False)])
 
     def test_cuda_graph_request_on_cpu_uses_the_eager_backend(self):
@@ -330,8 +331,8 @@ class Qwen3CheckpointTest(TestCase):
         eager_tables = [row.block_table for row in eager_prefill]
         for table in graph_tables + eager_tables:
             self.addCleanup(backend.kv_cache.release, table)
-        backend.execute_batch(graph_prefill, prefill_backend="hf")
-        backend.execute_batch(eager_prefill, prefill_backend="hf")
+        backend.execute_batch(graph_prefill)
+        backend.execute_batch(eager_prefill)
         shared = store.manager.fork(graph_tables[0])
         self.addCleanup(store.release, shared)
         shared_prefix = store.gather_layer(shared, 0)
@@ -379,7 +380,7 @@ class Qwen3CheckpointTest(TestCase):
         store = backend.kv_cache
         for table in tables:
             self.addCleanup(backend.kv_cache.release, table)
-        backend.execute_batch(prefill_rows, prefill_backend="hf")
+        backend.execute_batch(prefill_rows)
         held = store.allocate(store.manager.free_blocks * store.block_size)
         self.addCleanup(store.release, held)
 
@@ -398,13 +399,13 @@ class Qwen3CheckpointTest(TestCase):
         prefix_table, table = [row.block_table for row in prefill_rows]
         self.addCleanup(backend.kv_cache.release, prefix_table)
         self.addCleanup(backend.kv_cache.release, table)
-        backend.execute_batch(prefill_rows, prefill_backend="hf")
+        backend.execute_batch(prefill_rows)
         store = backend.kv_cache
         forked = store.manager.fork(prefix_table)
         self.addCleanup(backend.kv_cache.release, forked)
         snapshot = store.manager.snapshot()
         preserved = tuple(tensor.clone() for tensor in store.gather_layer(table, 0))
-        kernel = "tinyllm.model_executor.torch_backend.paged_forward.paged_prefill_attention"
+        kernel = "tinyllm.model_executor.torch_backend.paged_forward._packed_attention_forward"
         for error, expected in (
             (RuntimeError("forward failed"), RuntimeError),
             (torch.OutOfMemoryError("forward failed"), BackendBatchOutOfMemory),
@@ -423,7 +424,7 @@ class Qwen3CheckpointTest(TestCase):
                     ),
                 ]
                 with self.assertRaisesRegex(expected, "forward failed"):
-                    backend.execute_batch(rows, prefill_backend="triton_paged")
+                    backend.execute_batch(rows)
                 store.manager.rollback_slots(t0, 4, a0, created_table=False)
                 store.manager.rollback_slots(t1, 3, a1, created_table=False)
                 self.assertEqual(store.manager.snapshot(), snapshot)
@@ -437,7 +438,7 @@ class Qwen3CheckpointTest(TestCase):
             self._alloc_row(backend, [9], forked, sample=True, decode=False, request_id="f0"),
             self._alloc_row(backend, [10], table, sample=True, decode=False, request_id="p1"),
         ]
-        backend.execute_batch(rows, prefill_backend="hf")
+        backend.execute_batch(rows)
         self.assertEqual([forked.token_count, table.token_count], [5, 4])
 
     @torch.inference_mode()

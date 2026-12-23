@@ -1,4 +1,4 @@
-"""Measure HF dense versus Triton paged prefill on the configured GPU model."""
+"""Measure unified packed Triton paged prefill on the configured GPU model."""
 from __future__ import annotations
 
 import argparse
@@ -39,7 +39,7 @@ def print_summary(name: str, trials: list[dict[str, object]]) -> None:
         print(f"  {label}: {value:.2f} {unit}")
 
 
-def run_trial(backend: TorchCausalLMBackend, prompts: list[str], *, prefill_backend: str,
+def run_trial(backend: TorchCausalLMBackend, prompts: list[str], *,
               max_tokens: int, max_model_len: int, token_budget: int,
               chunk_size: int, timeout: float) -> dict[str, object]:
     engine = LLMEngine(
@@ -49,7 +49,6 @@ def run_trial(backend: TorchCausalLMBackend, prompts: list[str], *, prefill_back
             max_model_len=max_model_len,
             max_num_batched_tokens=token_budget,
             prefill_chunk_size=chunk_size,
-            prefill_backend=prefill_backend,
             enable_prefix_caching=False,
         ),
     )
@@ -114,7 +113,6 @@ def run_trial(backend: TorchCausalLMBackend, prompts: list[str], *, prefill_back
         elapsed = max(1e-9, finished_at - started)
         first_token_wall = max(ttft, default=elapsed)
         return {
-            "prefill_backend": prefill_backend,
             "prompt_tokens": [len(req.prompt_tokens) for req in requests],
             "generated_tokens": [len(req.output_tokens) for req in requests],
             "outputs": [list(req.output_tokens) for req in requests],
@@ -141,73 +139,40 @@ def benchmark_chunk_size(backend: TorchCausalLMBackend, prompts: list[str], *,
                         chunk_size: int, kernel_tiles: list[tuple[int, int]],
                         trials: int, max_tokens: int, max_model_len: int,
                         token_budget: int, timeout: float) -> bool:
-    dense_results: list[dict[str, object]] = []
     paged_results = {tile: [] for tile in kernel_tiles}
     for trial_index in range(trials):
-        def run(prefill_backend: str, tile: tuple[int, int] | None = None
-                ) -> dict[str, object]:
-            if tile is not None:
-                backend.paged_prefill_block_m, backend.paged_prefill_block_n = tile
-            label = "Dense HF/FA4" if tile is None else f"Triton paged tile={tile[0]}x{tile[1]}"
+        for tile in kernel_tiles:
+            backend.paged_prefill_block_m, backend.paged_prefill_block_n = tile
             print(
                 f"Chunk size {chunk_size}; trial {trial_index + 1}/{trials}: "
-                f"{label} warmup + measurement"
+                f"packed tile={tile[0]}x{tile[1]} warmup + measurement"
             )
-            return run_trial(
-                backend,
-                prompts,
-                prefill_backend=prefill_backend,
-                max_tokens=max_tokens,
-                max_model_len=max_model_len,
-                token_budget=token_budget,
-                chunk_size=chunk_size,
-                timeout=timeout,
+            paged_results[tile].append(
+                run_trial(
+                    backend,
+                    prompts,
+                    max_tokens=max_tokens,
+                    max_model_len=max_model_len,
+                    token_budget=token_budget,
+                    chunk_size=chunk_size,
+                    timeout=timeout,
+                )
             )
 
-        if trial_index % 2 == 0:
-            dense_results.append(run("hf"))
-        for tile in kernel_tiles:
-            paged_results[tile].append(run("triton_paged", tile))
-        if trial_index % 2 == 1:
-            dense_results.append(run("hf"))
-
-    print_summary(f"hf, chunk_size={chunk_size}", dense_results)
+    baseline_outputs = paged_results[kernel_tiles[0]][0]["outputs"]
     all_matches = True
     for tile in kernel_tiles:
         tile_results = paged_results[tile]
-        print(f"\nKernel tile {tile[0]}x{tile[1]} output checks:")
-        trial_matches = []
-        for trial_index, (dense, paged) in enumerate(zip(dense_results, tile_results), start=1):
-            matches = dense["outputs"] == paged["outputs"]
-            trial_matches.append(matches)
-            print(f"  trial {trial_index}/{trials}: greedy output tokens match: {matches}")
-            if not matches:
-                for request, (dense_tokens, paged_tokens) in enumerate(zip(
-                    dense["outputs"], paged["outputs"]
-                )):
-                    first_mismatch = next((index for index, (dense_token, paged_token) in
-                                           enumerate(zip(dense_tokens, paged_tokens))
-                                           if dense_token != paged_token), None)
-                    if first_mismatch is not None:
-                        print(
-                            f"    request={request} token_index={first_mismatch} "
-                            f"dense={dense_tokens[first_mismatch]} "
-                            f"paged={paged_tokens[first_mismatch]}"
-                        )
-                    elif len(dense_tokens) != len(paged_tokens):
-                        print(
-                            f"    request={request} output lengths differ: "
-                            f"dense={len(dense_tokens)} paged={len(paged_tokens)}"
-                        )
+        trial_matches = [trial["outputs"] == baseline_outputs for trial in tile_results]
         print_summary(
-            f"triton_paged, chunk_size={chunk_size}, tile={tile[0]}x{tile[1]}",
+            f"packed, chunk_size={chunk_size}, tile={tile[0]}x{tile[1]}",
             tile_results,
         )
         matches_all_trials = all(trial_matches)
         all_matches &= matches_all_trials
         print(
             f"Chunk size {chunk_size}, tile {tile[0]}x{tile[1]}: "
-            f"greedy output tokens match in every trial: {matches_all_trials}"
+            f"greedy output tokens match baseline in every trial: {matches_all_trials}"
         )
     return all_matches
 
@@ -227,7 +192,7 @@ def parse_kernel_tile(value: str) -> tuple[int, int]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Compare dense HF prefill against direct Triton paged prefill"
+        description="Benchmark unified packed Triton paged prefill across chunk sizes and tiles"
     )
     parser.add_argument("--model", required=True)
     parser.add_argument("--dtype", choices=("auto", "float16", "bfloat16", "float32"),

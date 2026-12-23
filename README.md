@@ -41,7 +41,7 @@ Each iteration schedules ready decode tokens first, then uses the remaining budg
 | Cache-aware admission | Use `--cache-aware-admission-window N` to favor prefix hits within the first N waiting requests under FCFS. The default KV usage threshold is 50%. |
 | Prefix caching | Enabled for paged KV backends. `--disable-prefix-caching` turns it off. `--max-prefix-cache-blocks` caps the index at 256 blocks by default. |
 | Async scheduling | Enabled. Use `--no-async-scheduling` to disable planning during backend execution. |
-| Prefill | `packed` for native Qwen3 and dense prefill for other models. Use `--prefill-backend hf` or `--prefill-backend triton_paged` to choose explicitly. |
+| Prefill | Unified `packed` Triton paged forward for native Qwen3. |
 | Full-input admission | Python's `EngineConfig.scheduler_reserve_full_isl` checks whether all known input tokens fit before admission. Set it to `False` to admit by current chunk size. |
 
 ## Tests and benchmarks

@@ -23,7 +23,7 @@ def wait_until(predicate, timeout: float, description: str) -> None:
 
 def make_engine(backend: TorchCausalLMBackend, *, max_model_len: int,
                 max_num_seqs: int, token_budget: int,
-                chunk_size: int, prefill_backend: str = "hf") -> LLMEngine:
+                chunk_size: int) -> LLMEngine:
     return LLMEngine(
         backend,
         config=EngineConfig(
@@ -31,7 +31,6 @@ def make_engine(backend: TorchCausalLMBackend, *, max_model_len: int,
             max_model_len=max_model_len,
             max_num_batched_tokens=token_budget,
             prefill_chunk_size=chunk_size,
-            prefill_backend=prefill_backend,
             enable_prefix_caching=False,
         ),
     )
@@ -52,8 +51,6 @@ def main() -> int:
     parser.add_argument("--max-tokens", type=int, default=8)
     parser.add_argument("--chunk-size", type=int, default=32)
     parser.add_argument("--token-budget", type=int, default=64)
-    parser.add_argument("--prefill-backend", choices=("packed", "hf", "triton_paged"),
-                        default=EngineConfig.prefill_backend)
     parser.add_argument("--repetitions", type=int, default=32,
                         help="repeat the long-prompt paragraph this many times")
     parser.add_argument("--trials", type=int, default=3,
@@ -109,15 +106,13 @@ def main() -> int:
         max_num_seqs=2,
         token_budget=args.token_budget,
         chunk_size=args.chunk_size,
-        prefill_backend=args.prefill_backend,
     )
     try:
-        # Warm the selected backend with both prompt shapes before measuring
+        # Warm the engine with both prompt shapes before measuring
         # responsiveness, so JIT compilation is not charged to the short request.
         chunked_engine.generate(long_prompt, max_tokens=2, timeout=args.timeout)
         chunked_engine.generate(short_prompt, max_tokens=2, timeout=args.timeout)
         print(f"Long prompt tokens: {long_length}; chunk size: {args.chunk_size}")
-        print(f"Candidate prefill backend: {args.prefill_backend}")
         trial_results = []
         for trial_index in range(args.trials):
             chunked_engine.start()

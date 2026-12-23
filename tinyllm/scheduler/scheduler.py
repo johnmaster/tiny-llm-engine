@@ -343,7 +343,6 @@ class Scheduler:
     def _call_backend_async(self, scheduler_output: SchedulerOutput) -> AsyncBatchOutput:
         return self.backend.execute_batch_async(
             scheduler_output.rows,
-            prefill_backend=self.config.prefill_backend,
             finished_req_ids=scheduler_output.finished_req_ids,
         )
 
@@ -355,7 +354,6 @@ class Scheduler:
     ) -> list[tuple[int | None, bool]]:
         return self.backend.execute_batch(
             rows,
-            prefill_backend=self.config.prefill_backend,
             finished_req_ids=finished_req_ids or set(),
         )
 
@@ -1231,7 +1229,6 @@ class Scheduler:
                 "max_model_len": self.config.max_model_len,
                 "max_num_batched_tokens": self.config.max_num_batched_tokens,
                 "prefill_chunk_size": self.config.prefill_chunk_size,
-                "prefill_backend": self.config.prefill_backend,
                 "async_scheduling": self.is_async_scheduler,
             }
             if self.prefix_cache is not None:
