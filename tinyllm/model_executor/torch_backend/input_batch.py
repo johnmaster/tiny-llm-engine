@@ -32,6 +32,7 @@ class CpuGpuBuffer:
         self.pin_memory = torch.device(device).type == "cuda"
         self._double_buffer = double_buffer and self.pin_memory
         self._slot = 0
+
         if self._double_buffer:
             self._cpu_buffers = (
                 torch.zeros(shape, dtype=dtype, device="cpu", pin_memory=True),
@@ -41,6 +42,7 @@ class CpuGpuBuffer:
         else:
             self.cpu = torch.zeros(shape, dtype=dtype, device="cpu", pin_memory=self.pin_memory)
             self._cpu_buffers = (self.cpu,)
+
         self.gpu = torch.zeros(shape, dtype=dtype, device=device)
 
     @property
@@ -67,6 +69,7 @@ class CpuGpuBuffer:
     def copy_2d_to_gpu(self, num_rows: int, num_cols: int) -> Any:
         if num_rows == 0 or num_cols == 0:
             return self.gpu[:num_rows, :num_cols]
+
         src = self.cpu[:num_rows, :num_cols]
         if self._double_buffer:
             # Keep incremental state in buffer 0 while staging async DMA through
@@ -77,6 +80,7 @@ class CpuGpuBuffer:
             self.gpu[:num_rows, :num_cols].copy_(stage, non_blocking=True)
             self._slot ^= 1
             return self.gpu[:num_rows, :num_cols]
+
         self.gpu[:num_rows, :num_cols].copy_(src, non_blocking=self.pin_memory)
         return self.gpu[:num_rows, :num_cols]
 
@@ -145,6 +149,7 @@ class PersistentBlockTable:
     def _ensure_page_capacity(self, num_pages: int) -> None:
         if num_pages <= self.max_blocks_per_req:
             return
+
         new_pages = max(num_pages, self.max_blocks_per_req * 2)
         old_buf = self.block_table
         new_buf = CpuGpuBuffer(
@@ -156,6 +161,7 @@ class PersistentBlockTable:
         )
         new_buf.cpu[:, : self.max_blocks_per_req].copy_(old_buf.cpu)
         self.block_table = new_buf
+
         if self._block_table_stage is not None:
             self._block_table_stage = (
                 self.torch.zeros(
@@ -171,6 +177,7 @@ class PersistentBlockTable:
                     pin_memory=True,
                 ),
             )
+
         self.max_blocks_per_req = new_pages
 
     def add_row(self, block_ids: Sequence[int], row_idx: int) -> None:
@@ -247,6 +254,7 @@ class PersistentBlockTable:
         self._ensure_token_capacity(total_tokens)
         block_size = self.block_size
         slots: list[int] = []
+
         for row_idx in range(num_reqs):
             blocks = self.row_blocks[row_idx]
             pos = old_lengths[row_idx]
@@ -257,6 +265,7 @@ class PersistentBlockTable:
                 first_slot = blocks[logical_block] * block_size + offset
                 slots.extend(range(first_slot, first_slot + span))
                 pos += span
+
         self.slot_mapping.cpu[:total_tokens] = self.torch.tensor(slots, dtype=self.torch.int64)
         return self.slot_mapping.copy_to_gpu(total_tokens)
 
@@ -278,12 +287,14 @@ class GPUInputBatch:
         max_num_batched_tokens: int,
         block_size: int,
         device: Any,
+        paged_prefill_block_m: int = 16,
     ) -> None:
         self.torch = torch
         self.max_num_seqs = max(1, max_num_seqs)
         self.max_num_batched_tokens = max(1, max_num_batched_tokens)
         self.block_size = block_size
         self.device = device
+        self.paged_prefill_block_m = max(1, paged_prefill_block_m)
 
         self._req_ids: list[str | None] = []
         self.req_id_to_index: dict[str, int] = {}
@@ -317,7 +328,18 @@ class GPUInputBatch:
         self.decode_rows = CpuGpuBuffer(
             torch, (self.max_num_seqs,), dtype=torch.int32, device=device
         )
-        initial_tiles = max(1, (self.max_num_batched_tokens + 15) // 16 + self.max_num_seqs)
+        # Pre-allocate enough rows for Triton prefill tiles (each tile covers up to
+        # `block_m` tokens of a single request):
+        # - `(max_num_batched_tokens + block_m - 1) // block_m`: ceil(total_tokens / block_m)
+        # - `+ max_num_seqs`: each request can leave at most 1 extra partial tail tile
+        #   because tokens from different requests cannot share a tile.
+        block_m = self.paged_prefill_block_m
+        initial_tiles = max(
+            1,
+            (self.max_num_batched_tokens + block_m - 1) // block_m + self.max_num_seqs,
+        )
+        # Each row stores a (row_idx, query_start) pair consumed by the Triton prefill kernel:
+        # col 0 = request index in the current batch, col 1 = starting query token offset.
         self.tiles = CpuGpuBuffer(
             torch, (initial_tiles, 2), dtype=torch.int32, device=device
         )
@@ -413,6 +435,7 @@ class GPUInputBatch:
         empty_indices = [i for i, req_id in enumerate(self._req_ids) if req_id is None]
         if not empty_indices:
             return
+
         empty_ptr = 0
         last_idx = len(self._req_ids) - 1
         while empty_ptr < len(empty_indices):
@@ -429,6 +452,7 @@ class GPUInputBatch:
             self.block_table.move_row(last_idx, tgt)
             empty_ptr += 1
             last_idx -= 1
+
         while self._req_ids and self._req_ids[-1] is None:
             self._req_ids.pop()
 
@@ -458,12 +482,14 @@ class GPUInputBatch:
     ) -> None:
         """Apply finished removals, incremental block appends, and align rows to ``0..B-1``."""
         self.clear_finished(finished_req_ids)
+
         for target_idx, row in enumerate(rows):
             req_id = row.request_id
             if not req_id:
                 raise ValueError("persistent GPUInputBatch requires non-empty ScheduledRequestInput.request_id")
             if row.block_table is None:
                 raise ValueError("persistent GPUInputBatch requires ScheduledRequestInput.block_table")
+
             if req_id not in self.req_id_to_index:
                 cur_idx = self.add_request(req_id, row.block_table.block_ids)
             else:
@@ -477,6 +503,7 @@ class GPUInputBatch:
                     self.block_table.add_row(row.block_table.block_ids, cur_idx)
                 elif row.new_block_ids:
                     self.block_table.append_row(row.new_block_ids, cur_idx)
+
             if cur_idx != target_idx:
                 self.swap_states(target_idx, cur_idx)
 
@@ -544,11 +571,13 @@ class GPUInputBatch:
             self.logits_indices.cpu[:num_sampled] = torch.tensor(
                 sampled_positions, dtype=torch.int64
             )
+
         decode_rows_gpu = None
         if decode_rows:
             num_dec = len(decode_rows)
             self.decode_rows.cpu[:num_dec] = torch.tensor(decode_rows, dtype=torch.int32)
             decode_rows_gpu = self.decode_rows.copy_to_gpu(num_dec)
+
         tiles_gpu = None
         if tiles:
             num_tiles = len(tiles)

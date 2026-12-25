@@ -54,6 +54,7 @@ class PagedKVTensorStore:
                 )
         else:
             logger.info("KV storage backend: ordinary torch.empty")
+
         # One contiguous page pool per layer is required by the GPU paged
         # attention kernel. CUDA VMM reserves stable virtual ranges and commits
         # physical memory only as block IDs are first touched.
@@ -112,6 +113,7 @@ class PagedKVTensorStore:
         """Pack request block tables and lengths into device tensors once per batch."""
         if not tables:
             raise ValueError("at least one block table is required")
+
         torch = self.torch
         max_pages = max(table.num_blocks for table in tables)
         page_table = torch.zeros((len(tables), max_pages), dtype=torch.int32, device=self.device)
@@ -121,6 +123,7 @@ class PagedKVTensorStore:
             page_table[row, : table.num_blocks] = torch.tensor(
                 table.block_ids, dtype=torch.int32, device=self.device
             )
+
         lengths = torch.tensor(
             [table.token_count for table in tables], dtype=torch.int32, device=self.device
         )
@@ -137,6 +140,7 @@ class PagedKVTensorStore:
         """Map query tokens to writable slots in packed or padded order."""
         if not tables or len(tables) != len(old_lengths) or len(tables) != len(query_lengths):
             raise ValueError("KV append metadata must match the batch size")
+
         width = 0 if packed else max(query_lengths)
         rows = []
         for table, start, length in zip(tables, old_lengths, query_lengths):
@@ -151,6 +155,7 @@ class PagedKVTensorStore:
             else:
                 slots.extend([-1] * (width - length))
                 rows.append(slots)
+
         return self.torch.tensor(rows, dtype=self.torch.int64, device=self.device)
 
     def write_layer(
@@ -208,8 +213,10 @@ class PagedKVTensorStore:
             key_parts.append(key_block[:count])
             value_parts.append(value_block[:count])
             remaining -= count
+
         if remaining:
             raise RuntimeError("block table is shorter than its valid token count")
+
         key = self.torch.cat(key_parts, dim=0).permute(1, 0, 2).unsqueeze(0).contiguous()
         value = self.torch.cat(value_parts, dim=0).permute(1, 0, 2).unsqueeze(0).contiguous()
         return key, value
@@ -233,11 +240,13 @@ class PagedKVTensorStore:
                         self.torch.empty(shape, dtype=self.dtype, device=self.device),
                     )
             self._storage[layer_idx] = storage
+
         if required_blocks:
             vmm_pair = self._vmm_storage[layer_idx]
             if vmm_pair is not None:
                 for buffer in vmm_pair:
                     buffer.commit_blocks(required_blocks)
+
         return storage
 
     def _allocate_vmm_layer(self, layer_idx: int, shape: tuple[int, ...]) -> tuple[Any, Any]:

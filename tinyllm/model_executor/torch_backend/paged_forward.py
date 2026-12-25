@@ -79,6 +79,7 @@ def _write_packed_kv(
         pages = context["graph_layer_pages"][layer_idx]
     else:
         pages = _layer_pages(store, layer_idx, context["tables"])
+
     if key.is_cuda and key.dtype == value.dtype == store.dtype:
         op = getattr(backend.torch.ops.tinyllm_cuda, "reshape_and_cache", None)
         if op is not None:
@@ -90,6 +91,7 @@ def _write_packed_kv(
                 slots.unsqueeze(0),
             )
             return pages
+
     for page, projection in zip(pages, (key, value)):
         page.flatten(0, 1).index_copy_(0, slots, projection.to(page.dtype))
     return pages
@@ -108,6 +110,7 @@ def _packed_attention_forward(
     scale = backend.model_adapter.attention_scale(module)
     observer = context.get("attention_observer")
     key_pages, value_pages = _write_packed_kv(backend, context, layer_idx, key, value)
+
     if context["mode"] == "packed_decode":
         output = paged_decode_attention(
             query,
@@ -122,6 +125,7 @@ def _packed_attention_forward(
         if "graph_layer_pages" not in context:
             backend._paged_attention_calls[layer_idx] += 1
         return output
+
     if "tiles" in context:
         tiles = context["tiles"]
         decode_rows = context["decode_rows"]
@@ -164,6 +168,7 @@ def _packed_attention_forward(
             scale=scale,
         )
         output[start:end] = result.squeeze(0).transpose(0, 1)
+
     return output
 
 

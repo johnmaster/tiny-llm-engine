@@ -332,6 +332,7 @@ if triton is not None:
             q_base = request * q_stride_b
             out_base = request * out_stride_b
             output_width = query_width
+
         query_positions = query_start + tl.arange(0, BLOCK_M)
         d = tl.arange(0, BLOCK_D)
         output_ptr = (
@@ -476,6 +477,7 @@ def paged_decode_attention(
         )
     if query.device.type != "cuda":
         raise RuntimeError("Triton paged decode requires CUDA tensors")
+
     _, query_heads, head_dim = query.shape
     _validate_kv_layout(key_cache, value_cache, query_heads, head_dim)
     output = query.new_empty(query.shape)
@@ -512,6 +514,7 @@ def _launch_paged_decode(
         batch_size = request_rows.numel()
     if batch_size == 0:
         return
+
     splits = (
         choose_decode_num_kv_splits(batch_size, query_heads)
         if num_kv_splits is None
@@ -519,6 +522,7 @@ def _launch_paged_decode(
     )
     if splits < 1:
         raise ValueError("num_kv_splits must be at least 1")
+
     block_d = triton.next_power_of_2(head_dim)
     if splits == 1:
         _paged_decode_kernel[(batch_size, query_heads)](
@@ -669,6 +673,7 @@ def paged_prefill_attention(
         raise ValueError(
             "paged prefill tiles must use block_m in {16, 32} and block_n in {64, 128}"
         )
+
     output = query.new_empty(query.shape)
     _launch_paged_prefill(
         query,
@@ -722,6 +727,7 @@ def paged_packed_attention(
             query_start_loc=query_start_loc,
             num_kv_splits=num_kv_splits,
         )
+
     if tiles is not None:
         _launch_paged_prefill(
             query,
@@ -736,6 +742,7 @@ def paged_packed_attention(
             block_n=block_n,
             tiles=tiles,
         )
+
     return output
 
 

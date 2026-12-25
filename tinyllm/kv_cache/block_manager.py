@@ -40,6 +40,7 @@ class PagedKVCacheManager:
             raise ValueError("num_blocks must be at least 1")
         if block_size < 1:
             raise ValueError("block_size must be at least 1")
+
         self.num_blocks = num_blocks
         self.block_size = block_size
         self._copy_block = copy_block
@@ -103,6 +104,7 @@ class PagedKVCacheManager:
 
             while len(self._block_hashes) > limit and self._cached_free:
                 self._forget_cached_block(next(iter(self._cached_free)))
+
             if len(self._block_hashes) > limit:
                 current = {block_id for _, block_id in entries}
                 excess = len(self._block_hashes) - limit
@@ -137,13 +139,16 @@ class PagedKVCacheManager:
                 return None
             if len(set(block_ids)) != len(block_ids):
                 raise ValueError("a physical block cannot appear twice in one block table")
+
             free_hits = sum(self._ref_counts[block_id] == 0 for block_id in block_ids)
             if required_free_blocks + free_hits > self.free_blocks:
                 return None
+
             for block_id in block_ids:
                 if self._ref_counts[block_id] == 0:
                     del self._cached_free[block_id]
                 self._ref_counts[block_id] += 1
+
             return BlockTable(block_ids, len(block_ids) * self.block_size, self._owner)
 
     def clear_cached_blocks(self) -> None:
@@ -212,10 +217,12 @@ class PagedKVCacheManager:
         with self._lock:
             if table is not None:
                 self._validate_table(table)
+
             extra, shared_tail = self._append_requirements(table, num_new_tokens)
             need = extra + int(shared_tail is not None)
             reserved = self._take_blocks(need) if need else []
             cow_copied = False
+
             try:
                 available = iter(reserved)
                 new_tail: BlockId | None = None
@@ -238,6 +245,7 @@ class PagedKVCacheManager:
                 assert new_tail is not None
                 table.block_ids[-1] = new_tail
                 self._release_block(shared_tail[0])
+
             table.block_ids.extend(appended)
             table.token_count += num_new_tokens
             return table, appended, cow_copied
@@ -260,6 +268,7 @@ class PagedKVCacheManager:
                     self._release_block(block_id)
                 table._released = True
                 return
+
             num_added = len(appended_blocks)
             if num_added:
                 if table.block_ids[-num_added:] != list(appended_blocks):
@@ -267,6 +276,7 @@ class PagedKVCacheManager:
                 del table.block_ids[-num_added:]
                 for block_id in reversed(appended_blocks):
                     self._release_block(block_id)
+
             table.token_count = previous_token_count
 
     def _append_requirements(
@@ -393,17 +403,20 @@ class PagedKVCacheManager:
         source = table.block_ids[logical_block]
         if self._ref_counts[source] == 1:
             return source
+
         copier = copy_block or self._copy_block
         if copier is None:
             raise RuntimeError(
                 "copy-on-write needs a copy_block callback to copy K/V data for every layer"
             )
+
         destination = self._take_blocks(1)[0]
         try:
             copier(source, destination, valid_tokens)
         except Exception:
             self._return_unpublished((destination,))
             raise
+
         table.block_ids[logical_block] = destination
         self._ref_counts[source] -= 1
         return destination
@@ -415,6 +428,7 @@ class PagedKVCacheManager:
                 f"KV block pool exhausted: requested {count} blocks, "
                 f"only {free_count} free ({self.num_blocks} total)"
             )
+
         ids = []
         for _ in range(count):
             if self._recycled:
@@ -426,6 +440,7 @@ class PagedKVCacheManager:
                 self._forget_cached_block(block_id)
             self._ref_counts[block_id] = 1
             ids.append(block_id)
+
         return ids
 
     def _blocks_for(self, num_tokens: int) -> int:

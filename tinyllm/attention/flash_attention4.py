@@ -75,6 +75,7 @@ def flash_attention4(
         softmax_scale=scale,
         causal=True,
     )
+
     padded = output.new_zeros((query.size(0) * query.size(1), *output.shape[1:]))
     padded.index_copy_(0, layout.query_indices, output)
     return padded.unflatten(0, query.shape[:2])

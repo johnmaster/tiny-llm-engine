@@ -261,6 +261,7 @@ class CudaVirtualBuffer:
     def __init__(self, *, torch: Any, shape: tuple[int, ...], dtype: Any, device: Any) -> None:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA VMM was requested but CUDA is unavailable")
+
         torch.cuda.init()
         self.torch = torch
         self.shape = shape
@@ -270,10 +271,12 @@ class CudaVirtualBuffer:
             self.device.index if self.device.index is not None else torch.cuda.current_device()
         )
         torch.cuda.set_device(self.device_id)
+
         self.element_size = torch.empty((), dtype=dtype).element_size()
         self.logical_bytes = self.element_size
         for dimension in shape:
             self.logical_bytes *= dimension
+
         self._driver = _driver()
         prop = _allocation_prop(self.device_id)
         granularity = ctypes.c_size_t()
@@ -287,6 +290,7 @@ class CudaVirtualBuffer:
         )
         self.granularity = granularity.value
         self.reserved_bytes = _align_up(self.logical_bytes, self.granularity)
+
         address = ctypes.c_uint64()
         self._driver._check(
             self._driver.lib.cuMemAddressReserve(
@@ -345,6 +349,7 @@ class CudaVirtualBuffer:
                 self._driver.lib.cuMemUnmap(address, size)
             self._driver.lib.cuMemRelease(handle.value)
             raise
+
         self._mapped.append((address, size, handle.value))
         self.committed_bytes = target
 
@@ -360,6 +365,7 @@ class CudaVirtualBuffer:
         for index in range(len(self.shape) - 2, -1, -1):
             strides_values[index] = strides_values[index + 1] * self.shape[index + 1]
         strides = (ctypes.c_int64 * len(self.shape))(*strides_values)
+
         managed = _DLManagedTensor()
         managed.dl_tensor = _DLTensor(
             ctypes.c_void_p(self.address),
@@ -374,6 +380,7 @@ class CudaVirtualBuffer:
         managed.manager_ctx = ctypes.c_void_p(managed_address)
         managed.deleter = _DLPACK_DELETER
         _DLPACK_OWNERS[managed_address] = _DLPackOwner(self, managed, shape, strides)
+
         try:
             capsule = _PY_CAPSULE_NEW(
                 managed_address,
@@ -388,15 +395,18 @@ class CudaVirtualBuffer:
     def close(self, *, synchronize: bool = True) -> None:
         if self._closed:
             return
+
         self.torch.cuda.set_device(self.device_id)
         if synchronize:
             self.torch.cuda.synchronize(self.device_id)
         self._closed = True
+
         for address, size, handle in reversed(self._mapped):
             self._driver._check(self._driver.lib.cuMemUnmap(address, size), "cuMemUnmap")
             self._driver._check(self._driver.lib.cuMemRelease(handle), "cuMemRelease")
         self._mapped.clear()
         self.committed_bytes = 0
+
         self._driver._check(
             self._driver.lib.cuMemAddressFree(self.address, self.reserved_bytes),
             "cuMemAddressFree",

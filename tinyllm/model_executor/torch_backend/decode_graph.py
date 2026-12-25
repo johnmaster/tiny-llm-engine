@@ -53,6 +53,7 @@ class PagedDecodeGraph:
         buckets = piecewise_bucket_sizes(max_batch_size)
         if not buckets:
             return 0
+
         num_layers = int(getattr(config, "num_hidden_layers", 1))
         hidden_size = int(getattr(config, "hidden_size", 1))
         intermediate_size = int(getattr(config, "intermediate_size", hidden_size * 4))
@@ -181,12 +182,14 @@ class PagedDecodeGraph:
             dtype=torch.int32,
             device=backend.device,
         )
+
         current_stream = cuda.current_stream(backend.device)
         stream = cuda.Stream(device=backend.device)
         stream.wait_stream(current_stream)
         graph = cuda.CUDAGraph()
         if self._graph_pool is None:
             self._graph_pool = cuda.graph_pool_handle()
+
         backend._paged_context = {
             "mode": "packed_decode",
             "cache_slots": slots,
@@ -202,6 +205,7 @@ class PagedDecodeGraph:
         finally:
             backend._paged_context = None
             current_stream.wait_stream(stream)
+
         return _CapturedBatch(
             graph=graph,
             output=output,
@@ -264,6 +268,7 @@ class PagedDecodeGraph:
             patch_input_ids(capture.token_data[0])
         capture.graph.replay()
         self.replays += 1
+
         # Clone out of the static graph output buffer so the next async replay on
         # the same bucket cannot overwrite sampled IDs before D2H / GPU scatter.
         return capture.output[:batch_size].clone()

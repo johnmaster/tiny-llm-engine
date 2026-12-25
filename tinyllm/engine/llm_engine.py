@@ -35,6 +35,7 @@ class LLMEngine:
             config = EngineConfig(max_num_seqs=8 if max_num_seqs is None else max_num_seqs)
         self.config = config
         self.async_scheduling = config.async_scheduling and _supports_async_scheduling(backend)
+
         if self.async_scheduling:
             self._scheduler: Scheduler = AsyncScheduler(backend, config=config)
             self._batch_queue_size = 2
@@ -47,6 +48,7 @@ class LLMEngine:
             self._batch_queue_size = 1
             self._batch_queue = None
             self._step_fn = self._scheduler.step
+
         self._stop = Event()
         self._wakeup = Event()
         self._shutdown_complete = Event()
@@ -166,6 +168,7 @@ class LLMEngine:
         if not first_shutdown:
             self._shutdown_complete.wait()
             return
+
         # Wait for in-flight model calls before releasing their KV tables.
         try:
             if thread is not None:
@@ -195,8 +198,10 @@ class LLMEngine:
         if not self.wait(req, timeout):
             self.cancel(req)
             raise TimeoutError(f"request {req.request_id} timed out")
+
         if req.status == RequestStatus.FAILED:
             raise RuntimeError(req.error)
         if req.status == RequestStatus.CANCELLED:
             raise RuntimeError(req.error or f"request {req.request_id} was cancelled")
+
         return req

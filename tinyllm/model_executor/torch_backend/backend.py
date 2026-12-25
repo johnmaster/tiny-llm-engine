@@ -67,10 +67,12 @@ class AsyncTorchBatchOutput:
     def get_output(self) -> list[tuple[int | None, bool]]:
         if self._output is not None:
             return self._output
+
         if self._ready_event is not None:
             self._ready_event.synchronize()
         # Release device tensor reference once the D2H transfer has completed.
         self._sampled_token_ids = None
+
         sampled_iter = (
             iter(self._sampled_cpu.tolist()) if self._sampled_cpu is not None else iter(())
         )
@@ -79,6 +81,7 @@ class AsyncTorchBatchOutput:
             token = int(next(sampled_iter)) if sample else None
             done = token is not None and is_eos_token(token, self._eos_token_id)
             outputs.append((token, done))
+
         self._output = outputs
         return outputs
 
@@ -100,6 +103,7 @@ def _validate_backend_options(
     """Validate backend options and resolve the requested model dtype."""
     if device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but PyTorch cannot see a CUDA GPU")
+
     dtype_map = {
         "auto": "auto",
         "float16": torch.float16,
@@ -108,12 +112,14 @@ def _validate_backend_options(
     }
     if dtype not in dtype_map:
         raise ValueError("dtype must be auto, float16, bfloat16, or float32")
+
     supported_attention = {"sdpa", "flash_attention_2", "flash_attention_3", "flash_attention_4"}
     if attention_backend not in supported_attention:
         choices = ", ".join(sorted(supported_attention))
         raise ValueError(f"attention_backend must be one of: {choices}")
     if attention_backend.startswith("flash_attention") and not device.startswith("cuda"):
         raise ValueError(f"{attention_backend} requires a CUDA device")
+
     if paged_prefill_block_m not in (16, 32) or paged_prefill_block_n not in (64, 128):
         raise ValueError(
             "paged prefill tiles must use block_m in {16, 32} and block_n in {64, 128}"
@@ -124,6 +130,7 @@ def _validate_backend_options(
         )
     if not 0 < gpu_memory_utilization <= 1:
         raise ValueError("gpu_memory_utilization must be in (0, 1]")
+
     return dtype_map[dtype]
 
 
@@ -193,6 +200,7 @@ class TorchCausalLMBackend:
             if self.tokenizer.eos_token_id is None:
                 raise RuntimeError("tokenizer needs a pad_token_id or eos_token_id")
             self.tokenizer.pad_token = self.tokenizer.eos_token
+
         self.device = torch.device(device)
         config = AutoConfig.from_pretrained(model_name_or_path)
         self.model = self._load_model(model_name_or_path, config, model_dtype, attention_backend)
@@ -205,6 +213,7 @@ class TorchCausalLMBackend:
                 f"{attention_backend} requires float16 or bfloat16 model weights; "
                 f"loaded dtype is {self.model.dtype}. Set --dtype bfloat16 or --dtype float16."
             )
+
         self.attention_backend = attention_backend
         text_config = getattr(self.model.config, "text_config", None) or self.model.config
         generation_config = getattr(self.model, "generation_config", None)
@@ -219,6 +228,7 @@ class TorchCausalLMBackend:
             self.eos_token_id = getattr(text_config, "eos_token_id", None)
         if self.eos_token_id is None:
             self.eos_token_id = self.tokenizer.eos_token_id
+
         self._vocab_size = getattr(text_config, "vocab_size", None)
         self._fatal_error: str | None = None
         self.model_adapter = resolve_model_adapter(text_config)
@@ -235,13 +245,16 @@ class TorchCausalLMBackend:
         self.kv_block_size = kv_block_size
         self.kv_cache = self._create_kv_cache(text_config, max_num_seqs * max_pages)
         self._configure_paged_attention(text_config)
+
         self._decode_graph: PagedDecodeGraph | None = None
         if enable_cuda_graph_decode:
             graph_max_pages = min(max_pages, self.kv_cache.manager.num_blocks)
             self._decode_graph = self._make_decode_graph(graph_max_pages, max_num_seqs)
+
         self._piecewise_graph: PiecewisePackedGraph | None = None
         if enable_piecewise_cuda_graph:
             self._piecewise_graph = self._make_piecewise_graph(max_num_batched_tokens)
+
         self._input_batch = GPUInputBatch(
             torch,
             max_num_seqs=max_num_seqs,
@@ -249,6 +262,7 @@ class TorchCausalLMBackend:
             max_num_batched_tokens=max_num_batched_tokens,
             block_size=kv_block_size,
             device=self.device,
+            paged_prefill_block_m=paged_prefill_block_m,
         )
         self._async_output_copy_stream = (
             torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
@@ -324,6 +338,7 @@ class TorchCausalLMBackend:
         self._peak_activation_bytes = peak_activation_bytes
         self._cudagraph_memory_bytes = cudagraph_memory_bytes
         self._profiled_kv_memory_bytes = max(0, available_kv_bytes)
+
         if available_kv_bytes < bytes_per_block:
             gib = 1024**3
             raise RuntimeError(
@@ -334,6 +349,7 @@ class TorchCausalLMBackend:
                 f"gpu_memory_utilization={self.gpu_memory_utilization:.2f}. "
                 "Try raising --gpu-memory-utilization or lowering --max-num-batched-tokens."
             )
+
         memory_limited_blocks = available_kv_bytes // bytes_per_block
         gib = 1024**3
         logger.info(
@@ -357,6 +373,7 @@ class TorchCausalLMBackend:
         head_dim = int(
             getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
         )
+
         if self.device.type == "cuda":
             bytes_per_element = torch.empty((), dtype=self.model.dtype).element_size()
             bytes_per_block = (
@@ -371,6 +388,7 @@ class TorchCausalLMBackend:
                 cudagraph_memory_bytes=cudagraph_memory_bytes,
             )
             max_blocks = min(max_blocks, memory_limited_blocks)
+
         return PagedKVTensorStore(
             torch=torch,
             num_blocks=max_blocks,
@@ -406,6 +424,7 @@ class TorchCausalLMBackend:
                 and hasattr(self.torch.ops.tinyllm_cuda, "reshape_and_cache")
             ):
                 return PagedDecodeGraph(self, max_pages, max_batch_size)
+
         logger.warning(
             "CUDA Graph decode requires native Qwen3 on CUDA with default RoPE, "
             "Triton, and the prebuilt reshape_and_cache kernel; using eager decode"
@@ -425,6 +444,7 @@ class TorchCausalLMBackend:
                 and hasattr(self.torch.ops.tinyllm_cuda, "reshape_and_cache")
             ):
                 return PiecewisePackedGraph(self, max_tokens)
+
         logger.warning(
             "Piecewise CUDA Graph requires native Qwen3 on CUDA with default RoPE, "
             "Triton, and the prebuilt reshape_and_cache kernel; using eager packed execution"
@@ -473,6 +493,7 @@ class TorchCausalLMBackend:
             for name, backend in self._attention_layers
             if backend != attention_backend
         ]
+
         if mismatched:
             details = ", ".join(f"{name}={backend}" for name, backend in mismatched)
             raise RuntimeError(
@@ -507,15 +528,18 @@ class TorchCausalLMBackend:
         """
         if not self._attention_layers:
             return None
+
         total = len(self._attention_layers)
         invoked = sum(self._attention_calls[name] > 0 for name, _ in self._attention_layers)
         prefill_layers = sum(count > 0 for count in self._paged_prefill_calls)
         paged_layers = sum(count > 0 for count in self._paged_attention_calls)
+
         decode_mode = (
             f"Triton paged decode {paged_layers}/{len(self._paged_attention_calls)} layers"
         )
         if self._decode_graph is not None:
             decode_mode += f", CUDA Graph replays: {self._decode_graph.replays}"
+
         prefill_mode = (
             f"Triton paged prefill {prefill_layers}/{total} layers"
             if prefill_layers
@@ -523,6 +547,7 @@ class TorchCausalLMBackend:
         )
         if self._piecewise_graph is not None:
             prefill_mode += f", Piecewise CUDA Graph replays: {self._piecewise_graph.replays}"
+
         return (
             f"Model adapter: {self.model_adapter.name}; attention layers executed: {invoked}/{total}; "
             f"prefill backend: {prefill_mode}; decode: {decode_mode}"
@@ -551,10 +576,12 @@ class TorchCausalLMBackend:
         """Drop GPU references to cached sampled tokens for finished or preempted requests."""
         if not request_ids:
             return
+
         cleared = False
         for request_id in request_ids:
             if self._prev_sampled_tokens.pop(request_id, None) is not None:
                 cleared = True
+
         if cleared and self._last_sampled_req_ids:
             cleared_set = set(request_ids)
             if any(req_id in cleared_set for req_id in self._last_sampled_req_ids):
@@ -669,6 +696,7 @@ class TorchCausalLMBackend:
         """Copy/scatter previous step's GPU sampled tokens into ``target_1d`` without CPU sync."""
         if not placeholder_targets:
             return
+
         torch = self.torch
         num_targets = len(placeholder_targets)
         last_tensor = self._last_sampled_tensor
@@ -742,9 +770,11 @@ class TorchCausalLMBackend:
                 )
             if require_nonempty_history and row.old_token_count == 0:
                 raise RequestBatchError(idx, "decode requires a nonempty sequence state")
+
             tables.append(table)
             old_lengths.append(row.old_token_count)
             query_lengths.append(count)
+
         return tables, old_lengths, query_lengths
 
     def execute_batch_async(
@@ -765,12 +795,14 @@ class TorchCausalLMBackend:
                 eos_token_id=self.eos_token_id,
                 copy_stream=self._async_output_copy_stream,
             )
+
         if (
             all(row.decode for row in rows)
             and self.device.type == "cuda"
             and paged_forward.triton is not None
         ):
             return self._decode_step_async(rows, finished_req_ids=finished)
+
         return self._execute_packed_async(rows, finished_req_ids=finished)
 
     def _execute_packed_async(
@@ -817,6 +849,7 @@ class TorchCausalLMBackend:
                             (row_idx, start)
                             for start in range(0, count, self.paged_prefill_block_m)
                         )
+
             staged = self._input_batch.stage_packed_inputs(
                 num_reqs=len(rows),
                 flat_tokens=flat_tokens,
@@ -829,6 +862,7 @@ class TorchCausalLMBackend:
                 decode_rows=decode_rows_list if use_triton else None,
                 tiles=tiles_list if use_triton else None,
             )
+
             context: dict[str, Any] = {
                 "mode": "packed",
                 "packed": True,
@@ -846,12 +880,14 @@ class TorchCausalLMBackend:
                 context["query_start_loc_tensor"] = staged["query_start_loc_tensor"]
                 if tiles_list:
                     context["old_lengths_tensor"] = staged["old_lengths_tensor"]
+
             self._paged_context = context
             input_ids = staged["input_ids"]
             position_ids = staged["position_ids"]
             logits_indices = staged["logits_indices"]
 
             self._patch_placeholder_tokens(input_ids, placeholder_targets)
+
             logits = None
             if (
                 self._piecewise_graph is not None
@@ -872,10 +908,13 @@ class TorchCausalLMBackend:
                     return_dict=True,
                 )
                 logits = result.logits
+
             if logits.size(0) != len(sampled_positions):
                 raise BackendFatalError("model returned the wrong number of packed logits")
+
             sampled_tensor = logits.argmax(dim=-1) if sampled_positions else None
             self._record_sampled_tokens(sampled_req_ids, sampled_tensor)
+
         return AsyncTorchBatchOutput(
             torch=torch,
             sample_flags=[row.sample for row in rows],
@@ -916,6 +955,7 @@ class TorchCausalLMBackend:
                     old_lengths=lengths,
                     seq_lengths=[table.token_count for table in working],
                 )
+
             sampled_tensor = self._decode_step_paged_tensor(
                 tokens,
                 working,
@@ -926,7 +966,9 @@ class TorchCausalLMBackend:
             )
             if sampled_tensor.shape[0] != len(rows):
                 raise BackendFatalError("model returned the wrong decode batch size")
+
             self._record_sampled_tokens([row.request_id for row in rows], sampled_tensor)
+
         return AsyncTorchBatchOutput(
             torch=self.torch,
             sample_flags=[True] * len(rows),
@@ -960,6 +1002,7 @@ class TorchCausalLMBackend:
                     self._paged_attention_calls[layer] += 1
                     self._attention_calls[name] += 1
                 return result
+
         return paged_forward.decode_step_paged_tensor(
             self,
             tokens,

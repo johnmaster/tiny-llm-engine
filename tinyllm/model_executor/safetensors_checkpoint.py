@@ -31,6 +31,7 @@ class SafetensorsCheckpoint:
         )
         if single_file is not None:
             return cls(model_name_or_path, revision, None, single_file)
+
         index_file = cached_file(
             model_name_or_path,
             "model.safetensors.index.json",
@@ -39,6 +40,7 @@ class SafetensorsCheckpoint:
         )
         if index_file is None:
             return None
+
         with Path(index_file).open(encoding="utf-8") as index:
             index_data = json.load(index)
         weight_map = index_data.get("weight_map") if isinstance(index_data, dict) else None
@@ -54,6 +56,7 @@ class SafetensorsCheckpoint:
             )
         ):
             raise ValueError(f"Invalid Safetensors weight map in {index_file}")
+
         return cls(model_name_or_path, revision, weight_map)
 
     def tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
@@ -66,6 +69,7 @@ class SafetensorsCheckpoint:
         parameters_by_shard: dict[str, set[str]] = {}
         for name, filename in self.weight_map.items():
             parameters_by_shard.setdefault(filename, set()).add(name)
+
         for filename, expected in parameters_by_shard.items():
             path = cached_file(self.model_name_or_path, filename, revision=self.revision)
             yield from _read_tensors(path, expected_names=expected, shard_name=filename)

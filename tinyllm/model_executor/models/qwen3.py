@@ -127,6 +127,7 @@ class Qwen3Attention(nn.Module):
     ) -> tuple[torch.Tensor, None]:
         if hidden_states.ndim == 2:
             raise RuntimeError("packed Qwen3 input requires paged attention")
+
         query, key, value = self.project_qkv(hidden_states, position_embeddings)
         if past_key_values is not None:
             key, value = past_key_values.update(key, value, self.layer_idx)
@@ -155,6 +156,7 @@ class Qwen3Attention(nn.Module):
                 scaling=self.scaling,
                 is_causal=is_causal,
             )
+
         return self.o_proj(output.reshape(*hidden_states.shape[:2], -1)), None
 
 
@@ -221,6 +223,7 @@ class Qwen3Model(nn.Module):
             )
         else:
             position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
         residual: torch.Tensor | None = None
         for layer in self.layers:
             hidden_states, residual = layer(
@@ -229,6 +232,7 @@ class Qwen3Model(nn.Module):
                 position_embeddings=position_embeddings,
                 **attention_inputs,
             )
+
         if residual is not None:
             hidden_states, _ = self.norm(hidden_states, residual)
             return hidden_states
@@ -270,6 +274,7 @@ class Qwen3ForCausalLM(nn.Module):
                 raise ValueError(
                     "packed input uses paged KV metadata instead of a dense cache or mask"
                 )
+
             hidden_states = self.model(
                 input_ids,
                 position_ids,
@@ -281,6 +286,7 @@ class Qwen3ForCausalLM(nn.Module):
                 hidden_states = hidden_states.index_select(0, logits_indices)
             logits = self.lm_head(hidden_states)
             return Qwen3Output(logits, None) if return_dict else (logits, None)
+
         if logits_indices is not None:
             raise ValueError("flat logits indices require packed input")
 
@@ -295,6 +301,7 @@ class Qwen3ForCausalLM(nn.Module):
                 past_length + query_length,
                 device=input_ids.device,
             ).unsqueeze(0)
+
         attention_mask, is_causal, flash_layout = self._prepare_dense_attention(
             attention_mask,
             past_length,
@@ -309,6 +316,7 @@ class Qwen3ForCausalLM(nn.Module):
             is_causal=is_causal,
             flash_attention4_layout=flash_layout,
         )
+
         logits = self.lm_head(hidden_states)
         output_cache = cache if use_cache else None
         return Qwen3Output(logits, output_cache) if return_dict else (logits, output_cache)
@@ -326,9 +334,11 @@ class Qwen3ForCausalLM(nn.Module):
         is_causal = is_flash or (implementation == "sdpa" and past_length == 0 and query_length > 1)
         if attention_mask is not None and attention_mask.all().item():
             attention_mask = None
+
         flash_layout = None
         if implementation == "flash_attention_4" and attention_mask is not None:
             flash_layout = FlashAttention4Layout.from_mask(attention_mask, query_length)
+
         if not is_flash and (
             attention_mask is not None
             or implementation == "eager"
@@ -377,6 +387,7 @@ def packed_checkpoint_slices(model: Qwen3ForCausalLM) -> dict[str, tuple[str, sl
                 if has_bias:
                     slices[f"{prefix}.{source}.bias"] = (f"{prefix}.{target}.bias", rows)
                 offset += size
+
     return slices
 
 
@@ -428,9 +439,11 @@ def _load_checkpoint_weights(
     weight_dtype = dtype if dtype != "auto" else getattr(config, "dtype", None)
     if weight_dtype is None and dtype == "auto":
         weight_dtype = getattr(config, "torch_dtype", None)
+
     for name, tensor in checkpoint.tensors():
         if name not in missing:
             raise ValueError(f"Unexpected or duplicate Qwen3 weight: {name}")
+
         target, rows = packed_slices.get(name, (name, None))
         metadata = expected[target]
         expected_shape = metadata.shape if rows is None else metadata[rows].shape
@@ -440,6 +453,7 @@ def _load_checkpoint_weights(
             )
         if weight_dtype is None:
             weight_dtype = tensor.dtype
+
         parent, _, parameter_name = target.rpartition(".")
         module = model.get_submodule(parent)
         if rows is None:
@@ -466,5 +480,6 @@ def _load_checkpoint_weights(
                 model.model.embed_tokens.weight = model.lm_head.weight
             model.lm_head.weight = model.model.embed_tokens.weight
             missing.difference_update((embeddings, head))
+
     if missing:
         raise ValueError(f"Missing Qwen3 checkpoint weights: {', '.join(sorted(missing))}")
