@@ -929,21 +929,21 @@ class TorchCausalLMBackend:
         *,
         finished_req_ids: Sequence[str] = (),
     ) -> AsyncTorchBatchOutput:
-        tokens: list[int] = []
+        input_tokens: list[int] = []
         placeholder_targets: list[tuple[int, str]] = []
-        working, lengths, _ = self._validate_managed_rows(
+        tables, old_lengths, _ = self._validate_managed_rows(
             rows, require_nonempty_history=True
         )
 
         for idx, row in enumerate(rows):
             if row.placeholder_input:
-                tokens.append(0)
+                input_tokens.append(0)
                 placeholder_targets.append((idx, row.request_id))
             else:
-                tokens.append(int(row.tokens[0]))
+                input_tokens.append(int(row.tokens[0]))
 
-        fill_fn = (
-            (lambda target_1d: self._fill_placeholder_tokens(target_1d, placeholder_targets))
+        fill_placeholders = (
+            (lambda input_ids: self._fill_placeholder_tokens(input_ids, placeholder_targets))
             if placeholder_targets
             else None
         )
@@ -951,37 +951,37 @@ class TorchCausalLMBackend:
             staged_inputs = None
             if self._decode_graph is None or self._attention_output_capture is not None:
                 staged_inputs = self._input_batch.stage_decode_inputs(
-                    tokens=tokens,
-                    old_lengths=lengths,
-                    seq_lengths=[table.token_count for table in working],
+                    tokens=input_tokens,
+                    old_lengths=old_lengths,
+                    seq_lengths=[table.token_count for table in tables],
                 )
 
-            sampled_tensor = self._decode_step_paged_tensor(
-                tokens,
-                working,
-                lengths,
-                fill_input_ids=fill_fn,
+            sampled_token_ids = self._decode_step_paged_tensor(
+                input_tokens,
+                tables,
+                old_lengths,
+                fill_input_ids=fill_placeholders,
                 staged_inputs=staged_inputs,
                 input_batch=self._input_batch,
             )
-            if sampled_tensor.shape[0] != len(rows):
+            if sampled_token_ids.shape[0] != len(rows):
                 raise BackendFatalError("model returned the wrong decode batch size")
 
-            self._record_sampled_tokens([row.request_id for row in rows], sampled_tensor)
+            self._record_sampled_tokens([row.request_id for row in rows], sampled_token_ids)
 
         return AsyncTorchBatchOutput(
             torch=self.torch,
             sample_flags=[True] * len(rows),
-            sampled_token_ids=sampled_tensor,
+            sampled_token_ids=sampled_token_ids,
             eos_token_id=self.eos_token_id,
             copy_stream=self._async_output_copy_stream,
         )
 
     def _decode_step_paged_tensor(
         self,
-        tokens: Sequence[int],
+        input_tokens: Sequence[int],
         tables: list[BlockTable],
-        lengths: list[int],
+        old_lengths: list[int],
         *,
         fill_input_ids: Any | None = None,
         staged_inputs: dict[str, Any] | None = None,
@@ -990,9 +990,9 @@ class TorchCausalLMBackend:
         """Replay the batch's CUDA Graph or eager paged decode and return GPU token IDs."""
         if self._decode_graph is not None and self._attention_output_capture is None:
             result = self._decode_graph.run_tensor(
-                tokens,
+                input_tokens,
                 tables,
-                lengths,
+                old_lengths,
                 fill_input_ids=fill_input_ids,
                 input_batch=input_batch,
             )
@@ -1005,9 +1005,9 @@ class TorchCausalLMBackend:
 
         return paged_forward.decode_step_paged_tensor(
             self,
-            tokens,
+            input_tokens,
             tables,
-            lengths,
+            old_lengths,
             fill_input_ids=fill_input_ids,
             staged_inputs=staged_inputs,
         )
