@@ -237,7 +237,7 @@ class PagedDecodeGraph:
         tables: Sequence[BlockTable],
         positions: Sequence[int],
         *,
-        patch_input_ids: Callable[[Any], None] | None = None,
+        fill_input_ids: Callable[[Any], None] | None = None,
         input_batch: GPUInputBatch | None = None,
     ) -> Any | None:
         """Replay the smallest suitable bucket and return sampled token IDs on GPU."""
@@ -264,8 +264,8 @@ class PagedDecodeGraph:
             self._captures[bucket] = capture
 
         self._stage_inputs(capture, tokens, tables, positions, input_batch=input_batch)
-        if patch_input_ids is not None:
-            patch_input_ids(capture.token_data[0])
+        if fill_input_ids is not None:
+            fill_input_ids(capture.token_data[0])
         capture.graph.replay()
         self.replays += 1
 

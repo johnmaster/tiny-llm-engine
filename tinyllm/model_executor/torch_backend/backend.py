@@ -677,7 +677,7 @@ class TorchCausalLMBackend:
         sampled_req_ids: list[str],
         sampled_tensor: Any | None,
     ) -> None:
-        """Cache sampled token IDs on-device for GPU-side placeholder patching next step."""
+        """Cache sampled token IDs on-device for GPU-side placeholder filling next step."""
         if sampled_tensor is None or not sampled_req_ids:
             self._last_sampled_tensor = None
             self._last_sampled_req_ids = []
@@ -688,7 +688,7 @@ class TorchCausalLMBackend:
             if request_id:
                 self._prev_sampled_tokens[request_id] = (sampled_tensor, index)
 
-    def _patch_placeholder_tokens(
+    def _fill_placeholder_tokens(
         self,
         target_1d: Any,
         placeholder_targets: Sequence[tuple[int, str]],
@@ -727,7 +727,7 @@ class TorchCausalLMBackend:
             pin = self.device.type == "cuda"
             for src_tensor, dst_positions, src_indices in groups.values():
                 if input_batch is not None:
-                    dst_t, src_t = input_batch.stage_patch_indices(dst_positions, src_indices)
+                    dst_t, src_t = input_batch.stage_placeholder_indices(dst_positions, src_indices)
                 elif pin:
                     dst_t = torch.tensor(dst_positions, dtype=torch.int64, pin_memory=True).to(
                         self.device, non_blocking=True
@@ -886,7 +886,7 @@ class TorchCausalLMBackend:
             position_ids = staged["position_ids"]
             logits_indices = staged["logits_indices"]
 
-            self._patch_placeholder_tokens(input_ids, placeholder_targets)
+            self._fill_placeholder_tokens(input_ids, placeholder_targets)
 
             logits = None
             if (
@@ -942,8 +942,8 @@ class TorchCausalLMBackend:
             else:
                 tokens.append(int(row.tokens[0]))
 
-        patch_fn = (
-            (lambda target_1d: self._patch_placeholder_tokens(target_1d, placeholder_targets))
+        fill_fn = (
+            (lambda target_1d: self._fill_placeholder_tokens(target_1d, placeholder_targets))
             if placeholder_targets
             else None
         )
@@ -960,7 +960,7 @@ class TorchCausalLMBackend:
                 tokens,
                 working,
                 lengths,
-                patch_input_ids=patch_fn,
+                fill_input_ids=fill_fn,
                 staged_inputs=staged_inputs,
                 input_batch=self._input_batch,
             )
@@ -983,7 +983,7 @@ class TorchCausalLMBackend:
         tables: list[BlockTable],
         lengths: list[int],
         *,
-        patch_input_ids: Any | None = None,
+        fill_input_ids: Any | None = None,
         staged_inputs: dict[str, Any] | None = None,
         input_batch: GPUInputBatch | None = None,
     ) -> Any:
@@ -993,7 +993,7 @@ class TorchCausalLMBackend:
                 tokens,
                 tables,
                 lengths,
-                patch_input_ids=patch_input_ids,
+                fill_input_ids=fill_input_ids,
                 input_batch=input_batch,
             )
             if result is not None:
@@ -1008,7 +1008,7 @@ class TorchCausalLMBackend:
             tokens,
             tables,
             lengths,
-            patch_input_ids=patch_input_ids,
+            fill_input_ids=fill_input_ids,
             staged_inputs=staged_inputs,
         )
 

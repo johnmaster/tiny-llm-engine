@@ -210,7 +210,7 @@ def decode_step_paged_tensor(
     tables: list[BlockTable],
     old_lengths: list[int],
     *,
-    patch_input_ids: Callable[[Any], None] | None = None,
+    fill_input_ids: Callable[[Any], None] | None = None,
     staged_inputs: dict[str, Any] | None = None,
 ) -> Any:
     """Run adapter-backed packed decode and return sampled token IDs on the backend device."""
@@ -218,8 +218,8 @@ def decode_step_paged_tensor(
     if staged_inputs is not None:
         ids = staged_inputs["input_ids"]
         positions = staged_inputs["position_ids"]
-        if patch_input_ids is not None:
-            patch_input_ids(ids)
+        if fill_input_ids is not None:
+            fill_input_ids(ids)
         backend._paged_context = {
             "mode": "packed_decode",
             "packed": True,
@@ -236,8 +236,8 @@ def decode_step_paged_tensor(
             backend._paged_context = None
 
     ids = torch.tensor(tokens, dtype=torch.long, device=backend.device)
-    if patch_input_ids is not None:
-        patch_input_ids(ids)
+    if fill_input_ids is not None:
+        fill_input_ids(ids)
     positions = torch.tensor(old_lengths, dtype=torch.long, device=backend.device)
     backend._paged_context = {
         "mode": "packed_decode",
