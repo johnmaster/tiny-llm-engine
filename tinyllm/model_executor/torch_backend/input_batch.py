@@ -343,10 +343,10 @@ class GPUInputBatch:
         self.tiles = CpuGpuBuffer(
             torch, (initial_tiles, 2), dtype=torch.int32, device=device
         )
-        self.placeholder_dst_indices = CpuGpuBuffer(
+        self.fill_dst_indices = CpuGpuBuffer(
             torch, (self.max_num_seqs,), dtype=torch.int64, device=device
         )
-        self.placeholder_src_indices = CpuGpuBuffer(
+        self.fill_src_indices = CpuGpuBuffer(
             torch, (self.max_num_seqs,), dtype=torch.int64, device=device
         )
 
@@ -378,34 +378,34 @@ class GPUInputBatch:
             self.torch, (new_cap, 2), dtype=self.torch.int32, device=self.device
         )
 
-    def _ensure_placeholder_capacity(self, num_indices: int) -> None:
-        if num_indices <= self.placeholder_dst_indices.shape[0]:
+    def _ensure_fill_capacity(self, num_indices: int) -> None:
+        if num_indices <= self.fill_dst_indices.shape[0]:
             return
-        new_cap = max(num_indices, self.placeholder_dst_indices.shape[0] * 2)
-        self.placeholder_dst_indices = CpuGpuBuffer(
+        new_cap = max(num_indices, self.fill_dst_indices.shape[0] * 2)
+        self.fill_dst_indices = CpuGpuBuffer(
             self.torch, (new_cap,), dtype=self.torch.int64, device=self.device
         )
-        self.placeholder_src_indices = CpuGpuBuffer(
+        self.fill_src_indices = CpuGpuBuffer(
             self.torch, (new_cap,), dtype=self.torch.int64, device=self.device
         )
 
-    def stage_placeholder_indices(
+    def stage_fill_indices(
         self,
         dst_positions: Sequence[int],
         src_indices: Sequence[int],
     ) -> tuple[Any, Any]:
         """Stage placeholder scatter index tensors via pre-allocated pinned buffers."""
         count = len(dst_positions)
-        self._ensure_placeholder_capacity(count)
-        self.placeholder_dst_indices.cpu[:count] = self.torch.tensor(
+        self._ensure_fill_capacity(count)
+        self.fill_dst_indices.cpu[:count] = self.torch.tensor(
             dst_positions, dtype=self.torch.int64
         )
-        self.placeholder_src_indices.cpu[:count] = self.torch.tensor(
+        self.fill_src_indices.cpu[:count] = self.torch.tensor(
             src_indices, dtype=self.torch.int64
         )
         return (
-            self.placeholder_dst_indices.copy_to_gpu(count),
-            self.placeholder_src_indices.copy_to_gpu(count),
+            self.fill_dst_indices.copy_to_gpu(count),
+            self.fill_src_indices.copy_to_gpu(count),
         )
 
     def add_request(self, req_id: str, block_ids: Sequence[int]) -> int:

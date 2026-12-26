@@ -428,11 +428,11 @@ class GPUInputBatchTest(TestCase):
         self.assertEqual(batch.block_table._block_table_stage_slot, 1)
 
         # Verify pinned placeholder scatter index staging and ping-pong alternation.
-        dst_t, src_t = batch.stage_placeholder_indices([0, 3], [1, 0])
+        dst_t, src_t = batch.stage_fill_indices([0, 3], [1, 0])
         self.assertEqual(dst_t.tolist(), [0, 3])
         self.assertEqual(src_t.tolist(), [1, 0])
-        self.assertEqual(batch.placeholder_dst_indices._slot, 1)
-        self.assertEqual(batch.placeholder_src_indices._slot, 1)
+        self.assertEqual(batch.fill_dst_indices._slot, 1)
+        self.assertEqual(batch.fill_src_indices._slot, 1)
 
         # Finish req-1, incrementally append a block to req-2 (now crossing to 3rd block -> auto-grow!).
         t2, b2_more, _ = manager.allocate_slots(t2, 4)

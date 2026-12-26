@@ -727,7 +727,7 @@ class TorchCausalLMBackend:
             pin = self.device.type == "cuda"
             for src_tensor, dst_positions, src_indices in groups.values():
                 if input_batch is not None:
-                    dst_t, src_t = input_batch.stage_placeholder_indices(dst_positions, src_indices)
+                    dst_t, src_t = input_batch.stage_fill_indices(dst_positions, src_indices)
                 elif pin:
                     dst_t = torch.tensor(dst_positions, dtype=torch.int64, pin_memory=True).to(
                         self.device, non_blocking=True
