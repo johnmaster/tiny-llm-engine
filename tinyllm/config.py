@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 
 SCHEDULING_POLICIES = ("fcfs", "priority")
+KV_CACHE_DTYPES = ("auto", "fp8")
 
 
 @dataclass(frozen=True)

@@ -152,8 +152,17 @@ class PiecewisePackedGraph:
             cos, sin = model.rotary_emb(residual.unsqueeze(0), position_ids.unsqueeze(0))
             cos_buf.copy_(cos)
             sin_buf.copy_(sin)
-            hidden = layers[0].input_layernorm(residual)
-            q, k, v = layers[0].self_attn.project_qkv(hidden, (cos_buf, sin_buf))
+            if layers[0].self_attn.qkv_proj.supports_prequant_fp8_input:
+                qkv_fp8, qkv_scale, _ = layers[0].input_layernorm.forward_quant_fp8(residual)
+                q, k, v = layers[0].self_attn.project_qkv(
+                    qkv_fp8,
+                    (cos_buf, sin_buf),
+                    fp8_scale=qkv_scale,
+                    out_dtype=dtype,
+                )
+            else:
+                hidden = layers[0].input_layernorm(residual)
+                q, k, v = layers[0].self_attn.project_qkv(hidden, (cos_buf, sin_buf))
             q_buf.copy_(q)
             k_buf.copy_(k)
             v_buf.copy_(v)
@@ -164,12 +173,32 @@ class PiecewisePackedGraph:
 
             def run_bridge() -> None:
                 projected = prev_layer.self_attn.o_proj(attn_out.flatten(1))
-                hidden, res = prev_layer.post_attention_layernorm(projected, residual)
-                mlp_out = prev_layer.mlp(hidden)
-                next_hidden, res = next_layer.input_layernorm(mlp_out, res)
-                if res.data_ptr() != residual.data_ptr():
-                    residual.copy_(res)
-                q, k, v = next_layer.self_attn.project_qkv(next_hidden, (cos_buf, sin_buf))
+                if prev_layer.mlp.gate_up_proj.supports_prequant_fp8_input:
+                    mlp_fp8, mlp_scale, res = (
+                        prev_layer.post_attention_layernorm.forward_quant_fp8(projected, residual)
+                    )
+                    mlp_out = prev_layer.mlp.forward_fp8(mlp_fp8, mlp_scale, dtype)
+                else:
+                    hidden, res = prev_layer.post_attention_layernorm(projected, residual)
+                    mlp_out = prev_layer.mlp(hidden)
+
+                if next_layer.self_attn.qkv_proj.supports_prequant_fp8_input:
+                    qkv_fp8, qkv_scale, res = next_layer.input_layernorm.forward_quant_fp8(
+                        mlp_out, res
+                    )
+                    if res.data_ptr() != residual.data_ptr():
+                        residual.copy_(res)
+                    q, k, v = next_layer.self_attn.project_qkv(
+                        qkv_fp8,
+                        (cos_buf, sin_buf),
+                        fp8_scale=qkv_scale,
+                        out_dtype=dtype,
+                    )
+                else:
+                    next_hidden, res = next_layer.input_layernorm(mlp_out, res)
+                    if res.data_ptr() != residual.data_ptr():
+                        residual.copy_(res)
+                    q, k, v = next_layer.self_attn.project_qkv(next_hidden, (cos_buf, sin_buf))
                 q_buf.copy_(q)
                 k_buf.copy_(k)
                 v_buf.copy_(v)
@@ -179,8 +208,14 @@ class PiecewisePackedGraph:
         def run_epilogue() -> None:
             last_layer = layers[-1]
             projected = last_layer.self_attn.o_proj(attn_out.flatten(1))
-            hidden, res = last_layer.post_attention_layernorm(projected, residual)
-            mlp_out = last_layer.mlp(hidden)
+            if last_layer.mlp.gate_up_proj.supports_prequant_fp8_input:
+                mlp_fp8, mlp_scale, res = last_layer.post_attention_layernorm.forward_quant_fp8(
+                    projected, residual
+                )
+                mlp_out = last_layer.mlp.forward_fp8(mlp_fp8, mlp_scale, dtype)
+            else:
+                hidden, res = last_layer.post_attention_layernorm(projected, residual)
+                mlp_out = last_layer.mlp(hidden)
             out_hidden, _ = model.norm(mlp_out, res)
             final_hidden.copy_(out_hidden)
 

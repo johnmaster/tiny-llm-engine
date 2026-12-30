@@ -22,13 +22,17 @@ _CU_MEM_LOCATION_TYPE_DEVICE = 1
 _CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3
 _CU_MEM_ALLOC_GRANULARITY_MINIMUM = 0
 _DL_DEVICE_CUDA = 2
+_DL_DATA_TYPE_UINT = 1
 _DL_DATA_TYPE_FLOAT = 2
 _DL_DATA_TYPE_BFLOAT = 4
 _DLPACK_CAPSULE_NAME = b"dltensor"
 _DLPACK_DTYPES = {
-    "torch.bfloat16": (_DL_DATA_TYPE_BFLOAT, 16),
-    "torch.float16": (_DL_DATA_TYPE_FLOAT, 16),
-    "torch.float32": (_DL_DATA_TYPE_FLOAT, 32),
+    "torch.bfloat16": (_DL_DATA_TYPE_BFLOAT, 16, False),
+    "torch.float16": (_DL_DATA_TYPE_FLOAT, 16, False),
+    "torch.float32": (_DL_DATA_TYPE_FLOAT, 32, False),
+    # Export 1-byte FP8 through DLPack as uint8 and view back to float8_e4m3fn
+    # so CUDA VMM works across all PyTorch DLPack versions without copying.
+    "torch.float8_e4m3fn": (_DL_DATA_TYPE_UINT, 8, True),
 }
 logger = logging.getLogger(__name__)
 
@@ -358,7 +362,7 @@ class CudaVirtualBuffer:
         dtype = _DLPACK_DTYPES.get(dtype_name)
         if dtype is None:
             raise TypeError(f"CUDA VMM does not support KV dtype {dtype_name}")
-        code, bits = dtype
+        code, bits, needs_view = dtype
 
         shape = (ctypes.c_int64 * len(self.shape))(*self.shape)
         strides_values = [1] * len(self.shape)
@@ -387,7 +391,8 @@ class CudaVirtualBuffer:
                 _DLPACK_CAPSULE_NAME,
                 ctypes.cast(_CAPSULE_DESTRUCTOR, ctypes.c_void_p),
             )
-            return self.torch.utils.dlpack.from_dlpack(capsule)
+            tensor = self.torch.utils.dlpack.from_dlpack(capsule)
+            return tensor.view(self.dtype) if needs_view else tensor
         except Exception:
             _dlmanaged_deleter(ctypes.pointer(managed))
             raise

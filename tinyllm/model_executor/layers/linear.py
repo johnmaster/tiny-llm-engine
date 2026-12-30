@@ -74,8 +74,20 @@ class LinearBase(nn.Module):
         else:
             self.register_parameter("bias", None)
 
+    @property
+    def supports_prequant_fp8_input(self) -> bool:
+        return bool(getattr(self.quant_method, "supports_prequant_fp8_input", False))
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.quant_method.apply(self, x, self.bias)
+
+    def forward_fp8(
+        self,
+        x_fp8: torch.Tensor,
+        x_scale: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        return self.quant_method.apply_prequant(self, x_fp8, x_scale, out_dtype, self.bias)
 
     def extra_repr(self) -> str:
         return (

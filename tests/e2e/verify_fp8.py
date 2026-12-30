@@ -40,10 +40,12 @@ DEFAULT_PROMPTS = (
 class RunMetrics:
     label: str
     quantization: str | None
+    kv_cache_dtype: str
     cuda_graph: bool
     weight_gib: float
     kv_blocks: int
     available_kv_gib: float
+    kv_storage_backend: str
     first_token_logits: torch.Tensor
     generated_tokens: list[int]
     generated_text: str
@@ -247,6 +249,7 @@ def run_engine_profile(
     dtype: str,
     attention_backend: str,
     quantization: str | None,
+    kv_cache_dtype: str,
     enable_cuda_graph: bool,
     max_num_seqs: int,
     max_model_len: int,
@@ -264,6 +267,7 @@ def run_engine_profile(
         device="cuda",
         attention_backend=attention_backend,
         quantization=quantization,
+        kv_cache_dtype=kv_cache_dtype,
         max_num_seqs=max_num_seqs,
         max_model_len=max_model_len,
         max_num_batched_tokens=max_num_batched_tokens,
@@ -285,10 +289,15 @@ def run_engine_profile(
     try:
         if quantization == "fp8" and expected_fp8_scheme is not None:
             _verify_fp8_model_layout(backend.model, expected_fp8_scheme)
+        if kv_cache_dtype == "fp8" and backend.kv_cache.dtype != torch.float8_e4m3fn:
+            raise AssertionError(
+                f"Expected float8_e4m3fn KV cache, got {backend.kv_cache.dtype}"
+            )
 
         weight_gib = _model_parameter_bytes(backend.model) / GIB
         kv_blocks = backend.kv_cache.manager.num_blocks
         available_kv_gib = backend._profiled_kv_memory_bytes / GIB
+        kv_storage_backend = backend.kv_cache.storage_backend
         first_token_logits = _capture_first_token_logits(backend, DEFAULT_PROMPTS[0])
 
         # Warmup (triggers Triton JIT and CUDA Graph capture before timing).
@@ -319,7 +328,8 @@ def run_engine_profile(
         )
 
         print(
-            f"  weight={weight_gib:.2f} GiB | kv_blocks={kv_blocks} ({available_kv_gib:.2f} GiB) | "
+            f"  weight={weight_gib:.2f} GiB | kv={kv_cache_dtype}/{kv_storage_backend} "
+            f"blocks={kv_blocks} ({available_kv_gib:.2f} GiB) | "
             f"TTFT={single_ttft_ms:.1f} ms | decode={single_decode_tok_s:.1f} tok/s | "
             f"batch({max_num_seqs})={batch_tok_s:.1f} tok/s | "
             f"graph_replays(decode={decode_replays}, piecewise={piecewise_replays})"
@@ -330,10 +340,12 @@ def run_engine_profile(
         return RunMetrics(
             label=label,
             quantization=quantization,
+            kv_cache_dtype=kv_cache_dtype,
             cuda_graph=enable_cuda_graph,
             weight_gib=weight_gib,
             kv_blocks=kv_blocks,
             available_kv_gib=available_kv_gib,
+            kv_storage_backend=kv_storage_backend,
             first_token_logits=first_token_logits,
             generated_tokens=generated_tokens,
             generated_text=generated_text,
@@ -388,6 +400,8 @@ def main() -> int:
 
     loaded_ext = load_cuda_kernels()
     has_fp8_quant_op = hasattr(torch.ops.tinyllm_cuda, "dynamic_per_token_quant_fp8")
+    has_fused_norm_quant_op = hasattr(torch.ops.tinyllm_cuda, "fused_add_rms_norm_quant_fp8")
+    has_fp8_kv_op = hasattr(torch.ops.tinyllm_cuda, "reshape_and_cache_fp8")
     device = torch.device("cuda")
     major, minor = torch.cuda.get_device_capability(device)
     total_vram_gib = torch.cuda.get_device_properties(device).total_memory / GIB
@@ -397,7 +411,11 @@ def main() -> int:
     print("=== Environment & Hardware ===")
     print(f"  GPU: {torch.cuda.get_device_name(device)} (SM{major}{minor}, {total_vram_gib:.1f} GiB)")
     print(f"  PyTorch: {torch.__version__} | CUDA: {torch.version.cuda}")
-    print(f"  CUDA extension loaded: {loaded_ext} | dynamic_per_token_quant_fp8: {has_fp8_quant_op}")
+    print(
+        f"  CUDA extension loaded: {loaded_ext} | "
+        f"fp8_quant={has_fp8_quant_op}, fused_norm_quant={has_fused_norm_quant_op}, "
+        f"fp8_kv_cache={has_fp8_kv_op}"
+    )
     print(f"  Probed W8A8 FP8 mode: scheme={scheme}, use_fast_accum={use_fast_accum}")
 
     if not args.skip_microbench:
@@ -418,6 +436,7 @@ def main() -> int:
     bf16_eager = run_engine_profile(
         label="BF16 Eager",
         quantization=None,
+        kv_cache_dtype="auto",
         enable_cuda_graph=False,
         expected_fp8_scheme=None,
         **common,
@@ -425,6 +444,7 @@ def main() -> int:
     bf16_graph = run_engine_profile(
         label="BF16 CUDA Graph",
         quantization=None,
+        kv_cache_dtype="auto",
         enable_cuda_graph=True,
         expected_fp8_scheme=None,
         **common,
@@ -432,6 +452,7 @@ def main() -> int:
     fp8_eager = run_engine_profile(
         label="FP8 Eager",
         quantization="fp8",
+        kv_cache_dtype="auto",
         enable_cuda_graph=False,
         expected_fp8_scheme=scheme,
         **common,
@@ -439,6 +460,15 @@ def main() -> int:
     fp8_graph = run_engine_profile(
         label="FP8 CUDA Graph",
         quantization="fp8",
+        kv_cache_dtype="auto",
+        enable_cuda_graph=True,
+        expected_fp8_scheme=scheme,
+        **common,
+    )
+    fp8_kv_graph = run_engine_profile(
+        label="FP8 + FP8KV Graph",
+        quantization="fp8",
+        kv_cache_dtype="fp8",
         enable_cuda_graph=True,
         expected_fp8_scheme=scheme,
         **common,
@@ -456,13 +486,13 @@ def main() -> int:
     weight_saved_gib = bf16_eager.weight_gib - fp8_eager.weight_gib
     weight_saved_pct = (weight_saved_gib / bf16_eager.weight_gib) * 100.0
 
-    print("\n=== Final Comparison Summary (BF16 vs W8A8 FP8) ===")
+    print("\n=== Final Comparison Summary (BF16 vs W8A8 FP8 vs FP8+FP8KV) ===")
     print(
         f"{'Profile':<18} {'Weights(GiB)':>12} {'AvailKV(GiB)':>12} {'KV Blocks':>10} "
         f"{'TTFT(ms)':>10} {'Decode(tok/s)':>14} {'Batch(tok/s)':>13}"
     )
     print("-" * 95)
-    for row in (bf16_eager, bf16_graph, fp8_eager, fp8_graph):
+    for row in (bf16_eager, bf16_graph, fp8_eager, fp8_graph, fp8_kv_graph):
         print(
             f"{row.label:<18} {row.weight_gib:>12.2f} {row.available_kv_gib:>12.2f} "
             f"{row.kv_blocks:>10d} {row.single_ttft_ms:>10.1f} "
@@ -485,6 +515,11 @@ def main() -> int:
         f"  FP8 Graph replays: decode={fp8_graph.decode_graph_replays}, "
         f"piecewise={fp8_graph.piecewise_graph_replays}"
     )
+    print(
+        f"  FP8+FP8KV Graph: storage={fp8_kv_graph.kv_storage_backend}, "
+        f"replays(decode={fp8_kv_graph.decode_graph_replays}, "
+        f"piecewise={fp8_kv_graph.piecewise_graph_replays})"
+    )
 
     failures: list[str] = []
     if weight_saved_gib <= 0.0:
@@ -499,6 +534,8 @@ def main() -> int:
         failures.append("FP8 CUDA Graph output tokens diverged from FP8 Eager")
     if fp8_graph.decode_graph_replays == 0 and fp8_graph.piecewise_graph_replays == 0:
         failures.append("Expected FP8 CUDA Graph profile to replay at least one captured graph")
+    if fp8_kv_graph.decode_graph_replays == 0 and fp8_kv_graph.piecewise_graph_replays == 0:
+        failures.append("Expected FP8+FP8KV CUDA Graph profile to replay at least one captured graph")
 
     if failures:
         print("\nFAILED:")

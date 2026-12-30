@@ -20,6 +20,7 @@ from tinyllm.ops.activation.silu_and_mul import silu_and_mul
 from tinyllm.ops.cuda_kernels import load_cuda_kernels
 from tinyllm.ops.normalization.rms_norm import fused_add_rms_norm, rms_norm
 from tinyllm.ops.position_encoding.rotary import apply_rotary, rotary_cos_sin
+from tinyllm.ops.quantization.fp8 import fused_add_rms_norm_quant_fp8, rms_norm_quant_fp8
 from tinyllm.model_executor.layers.linear import LinearBase
 from tinyllm.quantization.base_config import QuantizationConfig
 from tinyllm.model_executor.safetensors_checkpoint import SafetensorsCheckpoint
@@ -43,6 +44,16 @@ class RMSNorm(nn.Module):
         if residual is not None:
             return fused_add_rms_norm(hidden_states, residual, self.weight, self.eps)
         return rms_norm(hidden_states, self.weight, self.eps)
+
+    def forward_quant_fp8(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if residual is not None:
+            return fused_add_rms_norm_quant_fp8(hidden_states, residual, self.weight, self.eps)
+        x_fp8, x_scale = rms_norm_quant_fp8(hidden_states, self.weight, self.eps)
+        return x_fp8, x_scale, hidden_states
 
 
 class RotaryEmbedding(nn.Module):
@@ -127,8 +138,16 @@ class Qwen3Attention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        *,
+        fp8_scale: torch.Tensor | None = None,
+        out_dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        query, key, value = self.qkv_proj(hidden_states).split(self.qkv_sizes, dim=-1)
+        if fp8_scale is not None:
+            assert out_dtype is not None
+            qkv = self.qkv_proj.forward_fp8(hidden_states, fp8_scale, out_dtype)
+        else:
+            qkv = self.qkv_proj(hidden_states)
+        query, key, value = qkv.split(self.qkv_sizes, dim=-1)
         packed = hidden_states.ndim == 2
         if packed:
             query, key, value = query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0)
@@ -216,6 +235,18 @@ class Qwen3MLP(nn.Module):
         gate, up = gate_up.chunk(2, dim=-1)
         return self.down_proj(self.act_fn(gate) * up)
 
+    def forward_fp8(
+        self,
+        x_fp8: torch.Tensor,
+        x_scale: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        gate_up = self.gate_up_proj.forward_fp8(x_fp8, x_scale, out_dtype)
+        if self._use_silu_and_mul:
+            return self.down_proj(silu_and_mul(gate_up))
+        gate, up = gate_up.chunk(2, dim=-1)
+        return self.down_proj(self.act_fn(gate) * up)
+
 
 class Qwen3DecoderLayer(nn.Module):
     def __init__(
@@ -247,12 +278,40 @@ class Qwen3DecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         **attention_inputs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
+        if (
+            hidden_states.is_cuda
+            and hidden_states.ndim == 2
+            and self.self_attn.qkv_proj.supports_prequant_fp8_input
+        ):
+            out_dtype = hidden_states.dtype
+            qkv_fp8, qkv_scale, residual = self.input_layernorm.forward_quant_fp8(
+                hidden_states, residual
+            )
+            attention_output, _ = self.self_attn(
+                qkv_fp8,
+                fp8_scale=qkv_scale,
+                fp8_out_dtype=out_dtype,
+                **attention_inputs,
+            )
         else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        attention_output, _ = self.self_attn(hidden_states, **attention_inputs)
+            if residual is None:
+                residual = hidden_states
+                hidden_states = self.input_layernorm(hidden_states)
+            else:
+                hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            attention_output, _ = self.self_attn(hidden_states, **attention_inputs)
+
+        if (
+            attention_output.is_cuda
+            and attention_output.ndim == 2
+            and self.mlp.gate_up_proj.supports_prequant_fp8_input
+        ):
+            out_dtype = attention_output.dtype
+            mlp_fp8, mlp_scale, residual = self.post_attention_layernorm.forward_quant_fp8(
+                attention_output, residual
+            )
+            return self.mlp.forward_fp8(mlp_fp8, mlp_scale, out_dtype), residual
+
         hidden_states, residual = self.post_attention_layernorm(attention_output, residual)
         return self.mlp(hidden_states), residual
 

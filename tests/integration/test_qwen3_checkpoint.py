@@ -634,3 +634,40 @@ class Qwen3CheckpointTest(TestCase):
                 actual_qkv.flatten(), expected_qkv.flatten(), dim=0
             )
             self.assertGreater(float(cosine), 0.995)
+
+    @torch.inference_mode()
+    def test_fp8_kv_cache_cpu_generation_runs_cleanly(self):
+        from tinyllm.config import EngineConfig
+        from tinyllm.engine import LLMEngine
+
+        reference = self.reference_model()
+        reference.save_pretrained(self.path)
+
+        backend = TorchCausalLMBackend(
+            str(self.path),
+            device="cpu",
+            dtype="bfloat16",
+            kv_cache_dtype="fp8",
+            max_num_seqs=2,
+            max_model_len=16,
+            kv_block_size=4,
+        )
+        self.assertEqual(backend.kv_cache.dtype, torch.float8_e4m3fn)
+        self.assertTrue(backend.kv_cache.is_fp8)
+
+        engine = LLMEngine(
+            backend,
+            EngineConfig(
+                max_num_seqs=2,
+                max_model_len=16,
+                max_num_batched_tokens=16,
+                prefill_chunk_size=8,
+                async_scheduling=False,
+            ),
+        )
+        try:
+            req = engine.generate("hello", max_tokens=3)
+            self.assertGreaterEqual(len(req.output_tokens), 1)
+            self.assertLessEqual(len(req.output_tokens), 3)
+        finally:
+            engine.shutdown()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 
-from tinyllm.config import SCHEDULING_POLICIES, EngineConfig
+from tinyllm.config import KV_CACHE_DTYPES, SCHEDULING_POLICIES, EngineConfig
 from tinyllm.engine import LLMEngine
 from tinyllm.model_executor import ModelBackend
 from tinyllm.quantization import SUPPORTED_QUANTIZATION_METHODS
@@ -110,6 +110,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="online weight quantization method for native Qwen3 (e.g., fp8)",
     )
     parser.add_argument(
+        "--kv-cache-dtype",
+        choices=KV_CACHE_DTYPES,
+        default="auto",
+        help="KV cache storage dtype: auto (matches model dtype) or fp8 (float8_e4m3fn)",
+    )
+    parser.add_argument(
         "--attention-backend",
         choices=("sdpa", "flash_attention_2", "flash_attention_3", "flash_attention_4"),
         default="sdpa",
@@ -144,6 +150,7 @@ def _create_backend(args: argparse.Namespace, config: EngineConfig) -> ModelBack
         device=args.device,
         attention_backend=args.attention_backend,
         quantization=args.quantization,
+        kv_cache_dtype=args.kv_cache_dtype,
         max_num_seqs=config.max_num_seqs,
         max_model_len=config.max_model_len,
         max_num_batched_tokens=config.max_num_batched_tokens,
@@ -156,6 +163,8 @@ def _create_backend(args: argparse.Namespace, config: EngineConfig) -> ModelBack
     print(f"Attention backend: {backend.attention_backend}")
     if backend.quantization is not None:
         print(f"Quantization: {backend.quantization}")
+    if backend.kv_cache_dtype != "auto":
+        print(f"KV cache dtype: {backend.kv_cache_dtype} ({backend.kv_cache.dtype})")
     return backend
 
 

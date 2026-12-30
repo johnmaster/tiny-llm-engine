@@ -11,14 +11,21 @@ try:
 except ImportError as exc:
     raise SkipTest("FP8 kernel tests require PyTorch") from exc
 
+from tinyllm.attention.triton_paged import (
+    paged_decode_attention,
+    paged_prefill_attention,
+    triton,
+)
 from tinyllm.model_executor.layers.linear import LinearBase
 from tinyllm.ops.cuda_kernels import load_cuda_kernels
 from tinyllm.ops.quantization.fp8 import (
     FP8_SCALE_EPS,
     fp8_scaled_mm,
+    fused_add_rms_norm_quant_fp8,
     per_tensor_quant_fp8,
     per_token_quant_fp8,
     probe_fp8_scaled_mm_mode,
+    rms_norm_quant_fp8,
 )
 from tinyllm.quantization import Fp8Config
 
@@ -232,3 +239,155 @@ class Fp8QuantKernelTest(TestCase):
 
         eager_out = layer(fresh_x)
         torch.testing.assert_close(static_out, eager_out, rtol=0, atol=0)
+
+    @skipUnless(torch.cuda.is_available(), "requires a CUDA GPU")
+    @torch.inference_mode()
+    def test_cuda_fused_rms_norm_quant_fp8_matches_reference(self):
+        if not load_cuda_kernels() or not hasattr(
+            torch.ops.tinyllm_cuda, "fused_add_rms_norm_quant_fp8"
+        ):
+            self.skipTest("build the extension with python -m tinyllm.ops.build_cuda_kernels")
+
+        eps = 1e-6
+        dtypes = [torch.float32, torch.float16]
+        if torch.cuda.is_bf16_supported():
+            dtypes.append(torch.bfloat16)
+
+        for dtype in dtypes:
+            for width in (128, 1025, 4096):
+                with self.subTest(dtype=dtype, width=width):
+                    hidden = torch.randn(4, width, device="cuda", dtype=dtype)
+                    residual = torch.randn(4, width, device="cuda", dtype=dtype)
+                    weight = torch.linspace(0.5, 1.5, width, device="cuda", dtype=dtype)
+
+                    # Standalone rms_norm_quant_fp8
+                    ref_norm = (
+                        hidden.float()
+                        * torch.rsqrt(hidden.float().square().mean(dim=-1, keepdim=True) + eps)
+                        * weight.float()
+                    )
+                    ref_q, ref_scale = _reference_per_token_quant_fp8(ref_norm)
+                    actual_q, actual_scale = rms_norm_quant_fp8(hidden, weight, eps)
+                    torch.testing.assert_close(actual_scale, ref_scale, rtol=1e-4, atol=1e-6)
+                    cos = F.cosine_similarity(
+                        (actual_q.float() * actual_scale).flatten(),
+                        (ref_q.float() * ref_scale).flatten(),
+                        dim=0,
+                    )
+                    self.assertGreater(float(cos), 0.9999)
+
+                    # Fused add + rms_norm + quant_fp8
+                    expected_res = residual + hidden
+                    ref_fused_norm = (
+                        expected_res.float()
+                        * torch.rsqrt(
+                            expected_res.float().square().mean(dim=-1, keepdim=True) + eps
+                        )
+                        * weight.float()
+                    )
+                    ref_fq, ref_fscale = _reference_per_token_quant_fp8(ref_fused_norm)
+                    res_buf = residual.clone()
+                    actual_fq, actual_fscale, updated_res = fused_add_rms_norm_quant_fp8(
+                        hidden, res_buf, weight, eps
+                    )
+                    torch.testing.assert_close(updated_res, expected_res, rtol=0, atol=0)
+                    torch.testing.assert_close(actual_fscale, ref_fscale, rtol=1e-4, atol=1e-6)
+                    cos_fused = F.cosine_similarity(
+                        (actual_fq.float() * actual_fscale).flatten(),
+                        (ref_fq.float() * ref_fscale).flatten(),
+                        dim=0,
+                    )
+                    self.assertGreater(float(cos_fused), 0.9999)
+
+    @skipUnless(torch.cuda.is_available() and triton is not None, "requires CUDA + Triton")
+    @torch.inference_mode()
+    def test_fp8_kv_cache_write_and_triton_paged_attention(self):
+        if not load_cuda_kernels() or not hasattr(torch.ops.tinyllm_cuda, "reshape_and_cache_fp8"):
+            self.skipTest("build the extension with python -m tinyllm.ops.build_cuda_kernels")
+
+        torch.manual_seed(99)
+        num_blocks, block_size = 8, 16
+        query_heads, kv_heads, head_dim = 8, 2, 128
+        seq_len = 24
+        scale = head_dim**-0.5
+
+        for k_scale, v_scale in ((1.0, 1.0), (0.5, 0.25)):
+            with self.subTest(k_scale=k_scale, v_scale=v_scale):
+                k_bf16 = torch.randn(1, kv_heads, seq_len, head_dim, device="cuda", dtype=torch.bfloat16)
+                v_bf16 = torch.randn(1, kv_heads, seq_len, head_dim, device="cuda", dtype=torch.bfloat16)
+                q_prefill = torch.randn(
+                    1, query_heads, seq_len, head_dim, device="cuda", dtype=torch.bfloat16
+                )
+                q_decode = torch.randn(1, query_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+
+                k_cache_bf16 = torch.zeros(
+                    (num_blocks, block_size, kv_heads, head_dim),
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+                v_cache_bf16 = torch.zeros_like(k_cache_bf16)
+                k_cache_fp8 = torch.zeros(
+                    (num_blocks, block_size, kv_heads, head_dim),
+                    device="cuda",
+                    dtype=torch.float8_e4m3fn,
+                )
+                v_cache_fp8 = torch.zeros_like(k_cache_fp8)
+
+                # Write tokens across physical pages 3 and 1 to exercise non-sequential mapping.
+                slots = torch.tensor(
+                    [list(range(3 * block_size, 4 * block_size)) + list(range(1 * block_size, 1 * block_size + 8))],
+                    device="cuda",
+                    dtype=torch.int64,
+                )
+                torch.ops.tinyllm_cuda.reshape_and_cache(
+                    k_bf16, v_bf16, k_cache_bf16, v_cache_bf16, slots
+                )
+                torch.ops.tinyllm_cuda.reshape_and_cache_fp8(
+                    k_bf16, v_bf16, k_cache_fp8, v_cache_fp8, slots, k_scale, v_scale
+                )
+
+                page_table = torch.tensor([[3, 1]], device="cuda", dtype=torch.int32)
+                lengths = torch.tensor([seq_len], device="cuda", dtype=torch.int32)
+                old_lengths = torch.tensor([0], device="cuda", dtype=torch.int32)
+
+                # Prefill attention: FP8 KV vs BF16 KV
+                ref_prefill = paged_prefill_attention(
+                    q_prefill, k_cache_bf16, v_cache_bf16, page_table, old_lengths, lengths, scale
+                )
+                fp8_prefill = paged_prefill_attention(
+                    q_prefill,
+                    k_cache_fp8,
+                    v_cache_fp8,
+                    page_table,
+                    old_lengths,
+                    lengths,
+                    scale,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                )
+                cos_prefill = F.cosine_similarity(
+                    fp8_prefill.float().flatten(), ref_prefill.float().flatten(), dim=0
+                )
+                self.assertGreater(float(cos_prefill), 0.995)
+
+                # Decode attention (both single-split and split-KV FlashDecoding)
+                for splits in (1, 2):
+                    ref_decode = paged_decode_attention(
+                        q_decode, k_cache_bf16, v_cache_bf16, page_table, lengths, scale,
+                        num_kv_splits=splits,
+                    )
+                    fp8_decode = paged_decode_attention(
+                        q_decode,
+                        k_cache_fp8,
+                        v_cache_fp8,
+                        page_table,
+                        lengths,
+                        scale,
+                        num_kv_splits=splits,
+                        k_scale=k_scale,
+                        v_scale=v_scale,
+                    )
+                    cos_decode = F.cosine_similarity(
+                        fp8_decode.float().flatten(), ref_decode.float().flatten(), dim=0
+                    )
+                    self.assertGreater(float(cos_decode), 0.995)

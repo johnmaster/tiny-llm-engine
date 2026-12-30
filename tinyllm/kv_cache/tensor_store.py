@@ -33,7 +33,11 @@ class PagedKVTensorStore:
         head_dim: int,
         dtype: Any,
         device: Any,
+        k_scale: float = 1.0,
+        v_scale: float = 1.0,
     ) -> None:
+        if k_scale <= 0.0 or v_scale <= 0.0:
+            raise ValueError("KV cache scales must be positive")
         self.torch = torch
         self.block_size = block_size
         self.num_layers = num_layers
@@ -41,6 +45,9 @@ class PagedKVTensorStore:
         self.head_dim = head_dim
         self.dtype = dtype
         self.device = device
+        self.k_scale = float(k_scale)
+        self.v_scale = float(v_scale)
+        self.is_fp8 = str(dtype) == "torch.float8_e4m3fn"
         self._use_cuda_vmm = False
         if self.torch.device(device).type == "cuda":
             self._use_cuda_vmm, reason = probe_cuda_vmm(self.torch, device, dtype)
@@ -169,6 +176,11 @@ class PagedKVTensorStore:
             raise ValueError("key and value must have matching [tokens, heads, head_dim] shapes")
         if key.shape[1:] != (self.num_kv_heads, self.head_dim):
             raise ValueError("K/V tensor dimensions do not match this cache's model layout")
+
+        if self.is_fp8 and key.dtype != self.dtype:
+            fp8_max = float(self.torch.finfo(self.dtype).max)
+            key = (key.float() / self.k_scale).clamp(-fp8_max, fp8_max).to(self.dtype)
+            value = (value.float() / self.v_scale).clamp(-fp8_max, fp8_max).to(self.dtype)
 
         cursor = 0
         for block_id, offset, count in self._writable_spans(table, start, key.shape[0]):

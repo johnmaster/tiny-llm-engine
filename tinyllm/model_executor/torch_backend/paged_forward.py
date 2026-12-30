@@ -80,7 +80,19 @@ def _write_packed_kv(
     else:
         pages = _layer_pages(store, layer_idx, context["tables"])
 
-    if key.is_cuda and key.dtype == value.dtype == store.dtype:
+    if key.is_cuda and store.is_fp8:
+        op = getattr(backend.torch.ops.tinyllm_cuda, "reshape_and_cache_fp8", None)
+        if op is not None:
+            op(
+                key.transpose(0, 1).unsqueeze(0),
+                value.transpose(0, 1).unsqueeze(0),
+                *pages,
+                slots.unsqueeze(0),
+                store.k_scale,
+                store.v_scale,
+            )
+            return pages
+    elif key.is_cuda and key.dtype == value.dtype == store.dtype:
         op = getattr(backend.torch.ops.tinyllm_cuda, "reshape_and_cache", None)
         if op is not None:
             # The existing writer accepts a single strided row containing all tokens.
@@ -92,8 +104,14 @@ def _write_packed_kv(
             )
             return pages
 
-    for page, projection in zip(pages, (key, value)):
-        page.flatten(0, 1).index_copy_(0, slots, projection.to(page.dtype))
+    if store.is_fp8:
+        fp8_max = float(backend.torch.finfo(store.dtype).max)
+        for page, projection, kv_scale in zip(pages, (key, value), (store.k_scale, store.v_scale)):
+            quantized = (projection.float() / kv_scale).clamp(-fp8_max, fp8_max).to(store.dtype)
+            page.flatten(0, 1).index_copy_(0, slots, quantized)
+    else:
+        for page, projection in zip(pages, (key, value)):
+            page.flatten(0, 1).index_copy_(0, slots, projection.to(page.dtype))
     return pages
 
 
@@ -119,6 +137,8 @@ def _packed_attention_forward(
             context["page_table"],
             context["lengths"],
             scale,
+            k_scale=store.k_scale,
+            v_scale=store.v_scale,
         )
         if observer is not None:
             observer(context, layer_idx, query, output, scale)
@@ -142,6 +162,8 @@ def _packed_attention_forward(
             block_n=backend.paged_prefill_block_n,
             decode_rows=decode_rows,
             lengths=context["lengths"],
+            k_scale=store.k_scale,
+            v_scale=store.v_scale,
         )
         if observer is not None:
             observer(context, layer_idx, query, output, scale)
@@ -158,6 +180,9 @@ def _packed_attention_forward(
         context["tables"], context["old_lengths"], starts, starts[1:]
     ):
         keys, values = store.gather_layer(table, layer_idx)
+        if store.is_fp8:
+            keys = (keys.float() * store.k_scale).to(query.dtype)
+            values = (values.float() * store.v_scale).to(query.dtype)
         positions = torch.arange(table.token_count, device=query.device)
         mask = positions[None, :] <= positions[old_length:, None]
         result = torch.nn.functional.scaled_dot_product_attention(

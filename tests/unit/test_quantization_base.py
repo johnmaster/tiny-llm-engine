@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 
 from tinyllm.__main__ import _build_parser
+from tinyllm.kv_cache import cuda_vmm
 from tinyllm.model_executor.torch_backend.backend import _validate_backend_options
 from tinyllm.quantization import (
     Fp8Config,
@@ -104,7 +105,13 @@ class Fp8ConfigAndRegistryTest(TestCase):
         method = config.get_quant_method(object(), "model.layers.0.self_attn.qkv_proj")
         self.assertIsInstance(method, Fp8LinearMethod)
         self.assertIs(method.quant_config, config)
+        self.assertTrue(method.supports_prequant_fp8_input)
         self.assertIsNone(config.get_quant_method(object(), "model.layers.0.mlp.down_proj"))
+
+        per_tensor_method = Fp8Config(weight_quant_scheme="per_tensor").get_quant_method(
+            object(), "model.layers.0.self_attn.qkv_proj"
+        )
+        self.assertFalse(per_tensor_method.supports_prequant_fp8_input)
 
     def test_fp8_config_rejects_unknown_weight_quant_scheme(self):
         with self.assertRaisesRegex(ValueError, "weight_quant_scheme"):
@@ -129,8 +136,16 @@ class Fp8ConfigAndRegistryTest(TestCase):
         default_args = parser.parse_args(["--model", "/tmp/qwen3"])
         self.assertIsNone(default_args.quantization)
 
-        fp8_args = parser.parse_args(["--model", "/tmp/qwen3", "--quantization", "fp8"])
+        fp8_args = parser.parse_args(
+            ["--model", "/tmp/qwen3", "--quantization", "fp8", "--kv-cache-dtype", "fp8"]
+        )
         self.assertEqual(fp8_args.quantization, "fp8")
+        self.assertEqual(fp8_args.kv_cache_dtype, "fp8")
+        self.assertEqual(default_args.kv_cache_dtype, "auto")
+        self.assertEqual(
+            cuda_vmm._DLPACK_DTYPES["torch.float8_e4m3fn"],
+            (cuda_vmm._DL_DATA_TYPE_UINT, 8, True),
+        )
 
         fake_torch = SimpleNamespace(
             float16="fp16",
@@ -177,6 +192,23 @@ class Fp8ConfigAndRegistryTest(TestCase):
                 device="cpu",
                 attention_backend="sdpa",
                 quantization="fp8",
+                max_num_seqs=2,
+                max_model_len=16,
+                max_num_batched_tokens=16,
+                kv_block_size=4,
+                paged_prefill_block_m=16,
+                paged_prefill_block_n=64,
+                gpu_memory_utilization=0.85,
+            )
+
+        with self.assertRaisesRegex(ValueError, "kv_cache_dtype must be one of"):
+            _validate_backend_options(
+                fake_torch,
+                dtype="auto",
+                device="cpu",
+                attention_backend="sdpa",
+                quantization=None,
+                kv_cache_dtype="int8",
                 max_num_seqs=2,
                 max_model_len=16,
                 max_num_batched_tokens=16,

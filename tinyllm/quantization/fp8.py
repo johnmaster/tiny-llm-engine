@@ -47,6 +47,11 @@ class Fp8LinearMethod(QuantizeMethodBase):
     def __init__(self, quant_config: Fp8Config) -> None:
         self.quant_config = quant_config
         self._fp8_scaled_mm: Any = None
+        self._fp8_scaled_mm_prequant: Any = None
+
+    @property
+    def supports_prequant_fp8_input(self) -> bool:
+        return self.quant_config.weight_quant_scheme == "per_channel"
 
     def create_weights(
         self,
@@ -104,9 +109,10 @@ class Fp8LinearMethod(QuantizeMethodBase):
             nn.Parameter(stored_scale, requires_grad=False),
         )
 
-        from tinyllm.ops.quantization.fp8 import fp8_scaled_mm
+        from tinyllm.ops.quantization.fp8 import fp8_scaled_mm, fp8_scaled_mm_prequant
 
         self._fp8_scaled_mm = fp8_scaled_mm
+        self._fp8_scaled_mm_prequant = fp8_scaled_mm_prequant
 
     def apply(
         self,
@@ -123,6 +129,29 @@ class Fp8LinearMethod(QuantizeMethodBase):
             x,
             layer.weight,
             layer.weight_scale,
+            bias,
+            use_fast_accum=self.quant_config.use_fast_accum,
+        )
+
+    def apply_prequant(
+        self,
+        layer: Any,
+        x_fp8: Any,
+        x_scale: Any,
+        out_dtype: Any,
+        bias: Any | None = None,
+    ) -> Any:
+        fp8_scaled_mm_prequant = self._fp8_scaled_mm_prequant
+        if fp8_scaled_mm_prequant is None:
+            from tinyllm.ops.quantization.fp8 import fp8_scaled_mm_prequant
+
+            self._fp8_scaled_mm_prequant = fp8_scaled_mm_prequant
+        return fp8_scaled_mm_prequant(
+            x_fp8,
+            x_scale,
+            layer.weight,
+            layer.weight_scale,
+            out_dtype,
             bias,
             use_fast_accum=self.quant_config.use_fast_accum,
         )

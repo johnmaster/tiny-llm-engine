@@ -29,7 +29,12 @@ class Qwen3Adapter(ModelAdapter):
         if position_embeddings is None:
             raise RuntimeError("Qwen3 did not provide rotary position embeddings")
         if isinstance(module, Qwen3Attention):
-            return module.project_qkv(hidden_states, position_embeddings)
+            return module.project_qkv(
+                hidden_states,
+                position_embeddings,
+                fp8_scale=kwargs.get("fp8_scale"),
+                out_dtype=kwargs.get("fp8_out_dtype"),
+            )
         return prepare_qwen3_qkv(
             module,
             module.q_proj(hidden_states),

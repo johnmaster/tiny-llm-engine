@@ -45,6 +45,8 @@ if triton is not None:
         head_dim: tl.constexpr,
         page_size: tl.constexpr,
         scale,
+        k_scale,
+        v_scale,
         BLOCK_T: tl.constexpr,
         BLOCK_D: tl.constexpr,
         PACKED: tl.constexpr,
@@ -85,7 +87,7 @@ if triton is not None:
             key = tl.load(
                 k_ptr + key_offsets, valid[:, None] & (d[None, :] < head_dim), other=0
             ).to(tl.float32)
-            scores = tl.sum(key * q[None, :], axis=1) * scale
+            scores = tl.sum(key * q[None, :], axis=1) * (scale * k_scale)
             scores = tl.where(valid, scores, -float("inf"))
             block_max = tl.max(scores, axis=0)
             new_max = tl.maximum(running_max, block_max)
@@ -105,7 +107,7 @@ if triton is not None:
             running_max = new_max
 
         # Unused CUDA Graph rows have no KV tokens and produce a zero vector.
-        output = running_out / tl.where(seq_len > 0, running_sum, 1.0)
+        output = (running_out * v_scale) / tl.where(seq_len > 0, running_sum, 1.0)
         tl.store(
             out_ptr + token * out_stride_b + query_head * out_stride_h + d, output, d < head_dim
         )
@@ -141,6 +143,8 @@ if triton is not None:
         head_dim: tl.constexpr,
         page_size: tl.constexpr,
         scale,
+        k_scale,
+        v_scale,
         num_splits,
         BLOCK_T: tl.constexpr,
         BLOCK_D: tl.constexpr,
@@ -201,7 +205,7 @@ if triton is not None:
             key = tl.load(
                 k_ptr + key_offsets, valid[:, None] & (d[None, :] < head_dim), other=0
             ).to(tl.float32)
-            scores = tl.sum(key * q[None, :], axis=1) * scale
+            scores = tl.sum(key * q[None, :], axis=1) * (scale * k_scale)
             scores = tl.where(valid, scores, -float("inf"))
             block_max = tl.max(scores, axis=0)
             new_max = tl.maximum(running_max, block_max)
@@ -222,7 +226,7 @@ if triton is not None:
 
         safe_sum = tl.maximum(running_sum, 1.0e-20)
         tl.store(mid_lse_ptr + lse_offset, running_max + tl.log(safe_sum))
-        tl.store(mid_out_ptr + mid_offset, running_out / safe_sum, d < head_dim)
+        tl.store(mid_out_ptr + mid_offset, (running_out * v_scale) / safe_sum, d < head_dim)
 
     @triton.jit
     def _paged_decode_reduce_kernel(
@@ -310,10 +314,13 @@ if triton is not None:
         head_dim: tl.constexpr,
         page_size: tl.constexpr,
         scale,
+        k_scale,
+        v_scale,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
         PACKED: tl.constexpr,
+        KV_FP8: tl.constexpr,
     ):
         query_head = tl.program_id(1)
         if PACKED:
@@ -400,7 +407,11 @@ if triton is not None:
                     other=0,
                 )
 
-                scores = tl.dot(q, tl.trans(key)).to(tl.float32) * scale
+                if KV_FP8:
+                    key = key.to(q.dtype)
+                    value = value.to(q.dtype)
+
+                scores = tl.dot(q, tl.trans(key)).to(tl.float32) * (scale * k_scale)
                 causal = (
                     query_valid[:, None]
                     & valid_key[None, :]
@@ -421,7 +432,7 @@ if triton is not None:
                 running_sum = running_sum * alpha + tl.sum(probabilities, axis=1)
                 running_max = new_max
 
-            result = running_out / tl.maximum(running_sum[:, None], 1.0e-20)
+            result = (running_out * v_scale) / tl.maximum(running_sum[:, None], 1.0e-20)
             result = tl.where(query_valid[:, None], result, 0.0)
             tl.store(
                 output_ptr,
@@ -459,6 +470,8 @@ def paged_decode_attention(
     scale: float,
     *,
     num_kv_splits: int | None = None,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> Any:
     """Compute batched one-token attention using a device-side block table.
 
@@ -469,6 +482,7 @@ def paged_decode_attention(
         lengths: ``[batch]`` tensor of valid KV token counts.
         num_kv_splits: Optional FlashDecoding split factor; chosen statically by
             ``(batch, query_heads)`` when ``None``.
+        k_scale/v_scale: Dequantization scales for FP8 KV caches (1.0 for BF16/FP16).
     """
     if triton is None:
         raise RuntimeError(
@@ -490,6 +504,8 @@ def paged_decode_attention(
         scale,
         output,
         num_kv_splits=num_kv_splits,
+        k_scale=k_scale,
+        v_scale=v_scale,
     )
     return output
 
@@ -506,6 +522,8 @@ def _launch_paged_decode(
     request_rows: Any = None,
     query_start_loc: Any = None,
     num_kv_splits: int | None = None,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> None:
     packed = request_rows is not None
     batch_size, query_heads, head_dim = query.shape
@@ -551,6 +569,8 @@ def _launch_paged_decode(
             head_dim,
             page_size,
             scale,
+            k_scale,
+            v_scale,
             32,
             block_d,
             packed,
@@ -596,6 +616,8 @@ def _launch_paged_decode(
         head_dim,
         page_size,
         scale,
+        k_scale,
+        v_scale,
         splits,
         32,
         block_d,
@@ -661,6 +683,8 @@ def paged_prefill_attention(
     *,
     block_m: int = 16,
     block_n: int = 64,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> Any:
     """Tiled causal attention directly over the paged KV cache.
 
@@ -686,6 +710,8 @@ def paged_prefill_attention(
         output,
         block_m=block_m,
         block_n=block_n,
+        k_scale=k_scale,
+        v_scale=v_scale,
     )
     return output
 
@@ -705,6 +731,8 @@ def paged_packed_attention(
     decode_rows: Any = None,
     lengths: Any = None,
     num_kv_splits: int | None = None,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> Any:
     """Write disjoint prefill tiles and single-token rows into one packed output.
 
@@ -726,6 +754,8 @@ def paged_packed_attention(
             request_rows=decode_rows,
             query_start_loc=query_start_loc,
             num_kv_splits=num_kv_splits,
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
 
     if tiles is not None:
@@ -741,6 +771,8 @@ def paged_packed_attention(
             block_m=block_m,
             block_n=block_n,
             tiles=tiles,
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
 
     return output
@@ -759,10 +791,13 @@ def _launch_paged_prefill(
     block_m: int,
     block_n: int,
     tiles: Any = None,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> None:
     """Launch with per-row lengths for padded input or token offsets for packed input."""
     _, page_size, kv_heads, _ = key_cache.shape
     packed = tiles is not None
+    kv_fp8 = str(key_cache.dtype) == "torch.float8_e4m3fn"
     if packed:
         _, query_heads, head_dim = query.shape
         query_width = 0
@@ -797,10 +832,13 @@ def _launch_paged_prefill(
         head_dim,
         page_size,
         scale,
+        k_scale,
+        v_scale,
         block_m,
         block_n,
         block_d,
         packed,
+        kv_fp8,
         num_warps=4,
         num_stages=2,
     )

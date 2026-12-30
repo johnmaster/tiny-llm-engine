@@ -10,6 +10,7 @@ from itertools import accumulate, chain
 from numbers import Integral
 from typing import Any
 
+from tinyllm.config import KV_CACHE_DTYPES
 from tinyllm.kv_cache import BlockTable, PagedKVTensorStore
 from tinyllm.kv_cache.cuda_vmm import CudaVMMOutOfMemory
 from tinyllm.model_executor.adapters import resolve_model_adapter
@@ -94,6 +95,7 @@ def _validate_backend_options(
     device: str,
     attention_backend: str,
     quantization: str | None,
+    kv_cache_dtype: str = "auto",
     max_num_seqs: int,
     max_model_len: int,
     max_num_batched_tokens: int,
@@ -127,6 +129,9 @@ def _validate_backend_options(
         raise ValueError(f"quantization must be one of: {choices}")
     if quantization == "fp8" and dtype == "float32":
         raise ValueError("FP8 quantization requires auto, bfloat16, or float16 dtype (not float32)")
+    if kv_cache_dtype not in KV_CACHE_DTYPES:
+        choices = ", ".join(KV_CACHE_DTYPES)
+        raise ValueError(f"kv_cache_dtype must be one of: {choices}")
 
     if paged_prefill_block_m not in (16, 32) or paged_prefill_block_n not in (64, 128):
         raise ValueError(
@@ -165,6 +170,7 @@ class TorchCausalLMBackend:
         device: str = "cuda",
         attention_backend: str = "sdpa",
         quantization: str | None = None,
+        kv_cache_dtype: str = "auto",
         max_num_seqs: int = 8,
         max_model_len: int = 8192,
         max_num_batched_tokens: int = 512,
@@ -187,6 +193,7 @@ class TorchCausalLMBackend:
             device=device,
             attention_backend=attention_backend,
             quantization=quantization,
+            kv_cache_dtype=kv_cache_dtype,
             max_num_seqs=max_num_seqs,
             max_model_len=max_model_len,
             max_num_batched_tokens=max_num_batched_tokens,
@@ -196,6 +203,7 @@ class TorchCausalLMBackend:
             gpu_memory_utilization=gpu_memory_utilization,
         )
         self.quantization = quantization
+        self.kv_cache_dtype = kv_cache_dtype
         self.gpu_memory_utilization = gpu_memory_utilization
         self.max_num_seqs = max_num_seqs
         self.max_model_len = max_model_len
@@ -385,13 +393,16 @@ class TorchCausalLMBackend:
             getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
         )
 
+        kv_dtype = torch.float8_e4m3fn if self.kv_cache_dtype == "fp8" else self.model.dtype
+
         if self.device.type == "cuda":
-            bytes_per_element = torch.empty((), dtype=self.model.dtype).element_size()
+            model_bytes_per_element = torch.empty((), dtype=self.model.dtype).element_size()
+            kv_bytes_per_element = torch.empty((), dtype=kv_dtype).element_size()
             bytes_per_block = (
-                num_layers * 2 * num_kv_heads * head_dim * block_size * bytes_per_element
+                num_layers * 2 * num_kv_heads * head_dim * block_size * kv_bytes_per_element
             )
             cudagraph_memory_bytes = self._estimate_cudagraph_memory_bytes(
-                config, bytes_per_element
+                config, model_bytes_per_element
             )
             memory_limited_blocks = self._determine_available_kv_memory(
                 self.max_num_batched_tokens,
@@ -407,7 +418,7 @@ class TorchCausalLMBackend:
             num_layers=num_layers,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
-            dtype=self.model.dtype,
+            dtype=kv_dtype,
             device=self.device,
         )
 
@@ -428,11 +439,12 @@ class TorchCausalLMBackend:
             from tinyllm.attention.triton_paged import triton
             from tinyllm.model_executor.models.qwen3 import Qwen3ForCausalLM, RotaryEmbedding
 
+            cache_writer = "reshape_and_cache_fp8" if self.kv_cache.is_fp8 else "reshape_and_cache"
             if (
                 isinstance(self.model, Qwen3ForCausalLM)
                 and isinstance(self.model.model.rotary_emb, RotaryEmbedding)
                 and triton is not None
-                and hasattr(self.torch.ops.tinyllm_cuda, "reshape_and_cache")
+                and hasattr(self.torch.ops.tinyllm_cuda, cache_writer)
             ):
                 return PagedDecodeGraph(self, max_pages, max_batch_size)
 
@@ -448,11 +460,12 @@ class TorchCausalLMBackend:
             from tinyllm.attention.triton_paged import triton
             from tinyllm.model_executor.models.qwen3 import Qwen3ForCausalLM, RotaryEmbedding
 
+            cache_writer = "reshape_and_cache_fp8" if self.kv_cache.is_fp8 else "reshape_and_cache"
             if (
                 isinstance(self.model, Qwen3ForCausalLM)
                 and isinstance(self.model.model.rotary_emb, RotaryEmbedding)
                 and triton is not None
-                and hasattr(self.torch.ops.tinyllm_cuda, "reshape_and_cache")
+                and hasattr(self.torch.ops.tinyllm_cuda, cache_writer)
             ):
                 return PiecewisePackedGraph(self, max_tokens)
 
