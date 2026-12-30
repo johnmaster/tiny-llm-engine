@@ -529,6 +529,13 @@ class TorchCausalLMBackend:
                 f"Could not locate safetensors weights for Qwen3 model {model_name_or_path!r}"
             )
         quant_config = resolve_quantization_config(self.quantization, config)
+        if quant_config is not None and self.device.type == "cuda":
+            major, minor = self.torch.cuda.get_device_capability(self.device)
+            if (major, minor) < (8, 9):
+                raise RuntimeError(
+                    f"W8A8 FP8 quantization requires CUDA compute capability >= 8.9 (SM89+); "
+                    f"got SM{major}{minor}"
+                )
         model = load_qwen3(
             config,
             checkpoint,

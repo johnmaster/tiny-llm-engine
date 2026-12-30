@@ -45,6 +45,7 @@ class Fp8LinearMethod(QuantizeMethodBase):
 
     def __init__(self, quant_config: Fp8Config) -> None:
         self.quant_config = quant_config
+        self._fp8_scaled_mm: Any = None
 
     def create_weights(
         self,
@@ -102,12 +103,19 @@ class Fp8LinearMethod(QuantizeMethodBase):
             nn.Parameter(stored_scale, requires_grad=False),
         )
 
+        from tinyllm.ops.quantization.fp8 import fp8_scaled_mm
+
+        self._fp8_scaled_mm = fp8_scaled_mm
+
     def apply(
         self,
         layer: Any,
         x: Any,
         bias: Any | None = None,
     ) -> Any:
-        raise NotImplementedError(
-            "Fp8LinearMethod.apply() is not implemented yet (scheduled for Stage 3/4)"
-        )
+        fp8_scaled_mm = self._fp8_scaled_mm
+        if fp8_scaled_mm is None:
+            from tinyllm.ops.quantization.fp8 import fp8_scaled_mm
+
+            self._fp8_scaled_mm = fp8_scaled_mm
+        return fp8_scaled_mm(x, layer.weight, layer.weight_scale, bias)
