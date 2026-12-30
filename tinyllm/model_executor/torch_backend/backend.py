@@ -24,6 +24,7 @@ from tinyllm.model_executor.torch_backend import paged_forward
 from tinyllm.model_executor.torch_backend.decode_graph import PagedDecodeGraph
 from tinyllm.model_executor.torch_backend.input_batch import GPUInputBatch
 from tinyllm.model_executor.torch_backend.piecewise_graph import PiecewisePackedGraph
+from tinyllm.quantization import SUPPORTED_QUANTIZATION_METHODS, resolve_quantization_config
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,7 @@ def _validate_backend_options(
     dtype: str,
     device: str,
     attention_backend: str,
+    quantization: str | None,
     max_num_seqs: int,
     max_model_len: int,
     max_num_batched_tokens: int,
@@ -119,6 +121,10 @@ def _validate_backend_options(
         raise ValueError(f"attention_backend must be one of: {choices}")
     if attention_backend.startswith("flash_attention") and not device.startswith("cuda"):
         raise ValueError(f"{attention_backend} requires a CUDA device")
+
+    if quantization is not None and quantization not in SUPPORTED_QUANTIZATION_METHODS:
+        choices = ", ".join(SUPPORTED_QUANTIZATION_METHODS)
+        raise ValueError(f"quantization must be one of: {choices}")
 
     if paged_prefill_block_m not in (16, 32) or paged_prefill_block_n not in (64, 128):
         raise ValueError(
@@ -156,6 +162,7 @@ class TorchCausalLMBackend:
         dtype: str = "auto",
         device: str = "cuda",
         attention_backend: str = "sdpa",
+        quantization: str | None = None,
         max_num_seqs: int = 8,
         max_model_len: int = 8192,
         max_num_batched_tokens: int = 512,
@@ -177,6 +184,7 @@ class TorchCausalLMBackend:
             dtype=dtype,
             device=device,
             attention_backend=attention_backend,
+            quantization=quantization,
             max_num_seqs=max_num_seqs,
             max_model_len=max_model_len,
             max_num_batched_tokens=max_num_batched_tokens,
@@ -185,6 +193,7 @@ class TorchCausalLMBackend:
             paged_prefill_block_n=paged_prefill_block_n,
             gpu_memory_utilization=gpu_memory_utilization,
         )
+        self.quantization = quantization
         self.gpu_memory_utilization = gpu_memory_utilization
         self.max_num_seqs = max_num_seqs
         self.max_model_len = max_model_len
@@ -519,7 +528,20 @@ class TorchCausalLMBackend:
             raise RuntimeError(
                 f"Could not locate safetensors weights for Qwen3 model {model_name_or_path!r}"
             )
-        return load_qwen3(config, checkpoint, self.device, dtype, attention_backend)
+        quant_config = resolve_quantization_config(self.quantization, config)
+        model = load_qwen3(
+            config,
+            checkpoint,
+            self.device,
+            dtype,
+            attention_backend,
+            quant_config=quant_config,
+        )
+        if quant_config is not None and self.device.type == "cuda":
+            # Release BF16/FP16 source weights before startup KV memory profiling.
+            gc.collect()
+            self.torch.cuda.empty_cache()
+        return model
 
     def attention_summary(self) -> str | None:
         """Runtime diagnostic: summarize configured and actually called attention layers.

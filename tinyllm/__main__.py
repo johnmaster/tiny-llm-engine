@@ -7,6 +7,7 @@ import argparse
 from tinyllm.config import SCHEDULING_POLICIES, EngineConfig
 from tinyllm.engine import LLMEngine
 from tinyllm.model_executor import ModelBackend
+from tinyllm.quantization import SUPPORTED_QUANTIZATION_METHODS
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -103,6 +104,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dtype", choices=("auto", "float16", "bfloat16", "float32"), default="auto"
     )
     parser.add_argument(
+        "--quantization",
+        choices=SUPPORTED_QUANTIZATION_METHODS,
+        default=None,
+        help="online weight quantization method for native Qwen3 (e.g., fp8)",
+    )
+    parser.add_argument(
         "--attention-backend",
         choices=("sdpa", "flash_attention_2", "flash_attention_3", "flash_attention_4"),
         default="sdpa",
@@ -136,6 +143,7 @@ def _create_backend(args: argparse.Namespace, config: EngineConfig) -> ModelBack
         dtype=args.dtype,
         device=args.device,
         attention_backend=args.attention_backend,
+        quantization=args.quantization,
         max_num_seqs=config.max_num_seqs,
         max_model_len=config.max_model_len,
         max_num_batched_tokens=config.max_num_batched_tokens,
@@ -146,6 +154,8 @@ def _create_backend(args: argparse.Namespace, config: EngineConfig) -> ModelBack
     model_class = type(backend.model)
     print(f"Model implementation: {model_class.__module__}.{model_class.__name__}")
     print(f"Attention backend: {backend.attention_backend}")
+    if backend.quantization is not None:
+        print(f"Quantization: {backend.quantization}")
     return backend
 
 

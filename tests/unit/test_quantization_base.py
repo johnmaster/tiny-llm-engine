@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 
-from tinyllm.quantization import QuantizationConfig, QuantizeMethodBase
+from tinyllm.__main__ import _build_parser
+from tinyllm.model_executor.torch_backend.backend import _validate_backend_options
+from tinyllm.quantization import (
+    Fp8Config,
+    Fp8LinearMethod,
+    QuantizationConfig,
+    QuantizeMethodBase,
+    resolve_quantization_config,
+)
 
 try:
     import torch
@@ -85,6 +94,83 @@ class QuantizationBaseContractTest(TestCase):
         )
 
 
+class Fp8ConfigAndRegistryTest(TestCase):
+    def test_fp8_config_defaults_and_ignored_layers(self):
+        config = Fp8Config(ignored_layers=("model.layers.0.mlp.down_proj",))
+        self.assertEqual(config.get_name(), "fp8")
+        self.assertFalse(config.is_checkpoint_fp8_serialized)
+        self.assertEqual(config.weight_quant_scheme, "per_channel")
+
+        method = config.get_quant_method(object(), "model.layers.0.self_attn.qkv_proj")
+        self.assertIsInstance(method, Fp8LinearMethod)
+        self.assertIs(method.quant_config, config)
+        self.assertIsNone(config.get_quant_method(object(), "model.layers.0.mlp.down_proj"))
+
+    def test_fp8_config_rejects_unknown_weight_quant_scheme(self):
+        with self.assertRaisesRegex(ValueError, "weight_quant_scheme"):
+            Fp8Config(weight_quant_scheme="block_128")
+
+    def test_resolve_quantization_config(self):
+        self.assertIsNone(resolve_quantization_config(None))
+
+        resolved = resolve_quantization_config("fp8")
+        self.assertIsInstance(resolved, Fp8Config)
+        self.assertFalse(resolved.is_checkpoint_fp8_serialized)
+
+        with self.assertRaisesRegex(ValueError, "Unsupported quantization method"):
+            resolve_quantization_config("int4")
+
+        prequant_model_config = SimpleNamespace(quantization_config={"quant_method": "fp8"})
+        with self.assertRaisesRegex(ValueError, "Pre-quantized checkpoints"):
+            resolve_quantization_config("fp8", prequant_model_config)
+
+    def test_cli_parser_and_backend_validation_for_quantization(self):
+        parser = _build_parser()
+        default_args = parser.parse_args(["--model", "/tmp/qwen3"])
+        self.assertIsNone(default_args.quantization)
+
+        fp8_args = parser.parse_args(["--model", "/tmp/qwen3", "--quantization", "fp8"])
+        self.assertEqual(fp8_args.quantization, "fp8")
+
+        fake_torch = SimpleNamespace(
+            float16="fp16",
+            bfloat16="bf16",
+            float32="fp32",
+            cuda=SimpleNamespace(is_available=lambda: False),
+        )
+        dtype = _validate_backend_options(
+            fake_torch,
+            dtype="auto",
+            device="cpu",
+            attention_backend="sdpa",
+            quantization="fp8",
+            max_num_seqs=2,
+            max_model_len=16,
+            max_num_batched_tokens=16,
+            kv_block_size=4,
+            paged_prefill_block_m=16,
+            paged_prefill_block_n=64,
+            gpu_memory_utilization=0.85,
+        )
+        self.assertEqual(dtype, "auto")
+
+        with self.assertRaisesRegex(ValueError, "quantization must be one of"):
+            _validate_backend_options(
+                fake_torch,
+                dtype="auto",
+                device="cpu",
+                attention_backend="sdpa",
+                quantization="awq",
+                max_num_seqs=2,
+                max_model_len=16,
+                max_num_batched_tokens=16,
+                kv_block_size=4,
+                paged_prefill_block_m=16,
+                paged_prefill_block_n=64,
+                gpu_memory_utilization=0.85,
+            )
+
+
 @skipUnless(torch is not None, "LinearBase tests require PyTorch")
 class LinearBaseTest(TestCase):
     def test_unquantized_linear_base_matches_nn_linear_with_and_without_bias(self):
@@ -118,3 +204,37 @@ class LinearBaseTest(TestCase):
         self.assertIsInstance(skipped.quant_method, UnquantizedLinearMethod)
         self.assertEqual(config.seen_prefixes, ["use.me", "skip.me"])
         self.assertEqual(method.created, [(4, 6, None)])
+
+    def test_fp8_linear_method_online_weight_quantization_per_channel_and_per_tensor(self):
+        torch.manual_seed(7)
+        source_weight = torch.randn(16, 32, dtype=torch.bfloat16)
+        # Include an all-zero channel to verify scale clamping avoids NaN.
+        source_weight[3].zero_()
+
+        for scheme, expected_scale_shape in (("per_channel", (1, 16)), ("per_tensor", (1,))):
+            config = Fp8Config(weight_quant_scheme=scheme)
+            layer = LinearBase(32, 16, quant_config=config, prefix="model.layers.0.self_attn.o_proj")
+            self.assertIsInstance(layer.quant_method, Fp8LinearMethod)
+
+            layer.weight = nn.Parameter(source_weight.clone(), requires_grad=False)
+            layer.quant_method.process_weights_after_loading(layer)
+
+            self.assertEqual(layer.weight.dtype, torch.float8_e4m3fn)
+            self.assertEqual(tuple(layer.weight.shape), (32, 16))
+            self.assertEqual(layer.weight.stride(), (1, 32))
+            self.assertTrue(layer.weight.t().is_contiguous())
+
+            self.assertEqual(layer.weight_scale.dtype, torch.float32)
+            self.assertEqual(tuple(layer.weight_scale.shape), expected_scale_shape)
+            self.assertFalse(torch.isnan(layer.weight.float()).any())
+
+            reconstructed = (layer.weight.float() * layer.weight_scale).t()
+            cosine = torch.nn.functional.cosine_similarity(
+                reconstructed.flatten(), source_weight.float().flatten(), dim=0
+            )
+            self.assertGreater(float(cosine), 0.995)
+
+    def test_fp8_serialized_checkpoint_mode_raises_not_implemented(self):
+        config = Fp8Config(is_checkpoint_fp8_serialized=True)
+        with self.assertRaises(NotImplementedError):
+            LinearBase(16, 16, quant_config=config, prefix="model.layers.0.self_attn.o_proj")

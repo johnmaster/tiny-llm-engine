@@ -584,3 +584,53 @@ class Qwen3CheckpointTest(TestCase):
 
         ids = torch.tensor([[2, 3, 4], [5, 6, 7]])
         torch.testing.assert_close(model(input_ids=ids).logits, reference(input_ids=ids).logits)
+
+    @torch.inference_mode()
+    def test_online_fp8_quantization_converts_transformer_linears_and_keeps_embeddings_dense(self):
+        reference = self.reference_model()
+        reference.save_pretrained(self.path)
+
+        backend = TorchCausalLMBackend(
+            str(self.path),
+            device="cpu",
+            dtype="bfloat16",
+            quantization="fp8",
+            max_num_seqs=2,
+            max_model_len=16,
+            kv_block_size=4,
+        )
+        self.addCleanup(backend.release_kv_cache_storage)
+        model = backend.model
+
+        self.assertEqual(backend.quantization, "fp8")
+        self.assertEqual(model.dtype, torch.bfloat16)
+        self.assertEqual(model.model.embed_tokens.weight.dtype, torch.bfloat16)
+        self.assertEqual(model.lm_head.weight.dtype, torch.bfloat16)
+        self.assertEqual(model.model.norm.weight.dtype, torch.bfloat16)
+
+        for layer_idx, layer in enumerate(model.model.layers):
+            self.assertEqual(layer.input_layernorm.weight.dtype, torch.bfloat16)
+            self.assertEqual(layer.post_attention_layernorm.weight.dtype, torch.bfloat16)
+            for proj in (
+                layer.self_attn.qkv_proj,
+                layer.self_attn.o_proj,
+                layer.mlp.gate_up_proj,
+                layer.mlp.down_proj,
+            ):
+                self.assertEqual(proj.weight.dtype, torch.float8_e4m3fn)
+                self.assertEqual(tuple(proj.weight.shape), (proj.in_features, proj.out_features))
+                self.assertEqual(proj.weight.stride(), (1, proj.in_features))
+                self.assertEqual(proj.weight_scale.dtype, torch.float32)
+                self.assertEqual(tuple(proj.weight_scale.shape), (1, proj.out_features))
+
+            ref_attn = reference.model.layers[layer_idx].self_attn
+            expected_qkv = torch.cat(
+                (ref_attn.q_proj.weight, ref_attn.k_proj.weight, ref_attn.v_proj.weight)
+            ).to(torch.float32)
+            actual_qkv = (
+                layer.self_attn.qkv_proj.weight.float() * layer.self_attn.qkv_proj.weight_scale
+            ).t()
+            cosine = torch.nn.functional.cosine_similarity(
+                actual_qkv.flatten(), expected_qkv.flatten(), dim=0
+            )
+            self.assertGreater(float(cosine), 0.995)
