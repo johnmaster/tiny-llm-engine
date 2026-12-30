@@ -525,3 +525,62 @@ class Qwen3CheckpointTest(TestCase):
                 torch.testing.assert_close(actual_next.logits[valid], expected_next.logits[valid])
 
         self.assertEqual(calls, ["dense"] * 2 + ["varlen"] * 4)
+
+    @torch.inference_mode()
+    def test_linear_base_quant_config_prefixes_and_post_load_hooks(self):
+        from tinyllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+        from tinyllm.quantization import QuantizationConfig
+
+        reference = self.reference_model()
+        reference.save_pretrained(self.path)
+        config = Qwen3Config.from_pretrained(self.path)
+        checkpoint = SafetensorsCheckpoint.find(str(self.path), None)
+        self.assertIsNotNone(checkpoint)
+
+        seen_prefixes: list[str] = []
+        processed_prefixes: list[str] = []
+
+        test_case = self
+
+        class RecordingMethod(UnquantizedLinearMethod):
+            def process_weights_after_loading(self, layer) -> None:
+                test_case.assertFalse(layer.weight.is_meta)
+                processed_prefixes.append(layer.prefix)
+
+        recording_method = RecordingMethod()
+
+        class RecordingConfig(QuantizationConfig):
+            def get_name(self) -> str:
+                return "recording"
+
+            def get_quant_method(self, layer, prefix: str):
+                seen_prefixes.append(prefix)
+                return recording_method
+
+        model = load_qwen3(
+            config,
+            checkpoint,
+            torch.device("cpu"),
+            torch.float32,
+            "sdpa",
+            quant_config=RecordingConfig(),
+        ).eval()
+
+        expected_prefixes = [
+            f"model.layers.{idx}.{proj}"
+            for idx in range(config.num_hidden_layers)
+            for proj in (
+                "self_attn.qkv_proj",
+                "self_attn.o_proj",
+                "mlp.gate_up_proj",
+                "mlp.down_proj",
+            )
+        ]
+        self.assertEqual(seen_prefixes, expected_prefixes)
+        self.assertEqual(processed_prefixes, expected_prefixes)
+        self.assertIsInstance(model.model.layers[0].self_attn.qkv_proj, LinearBase)
+        self.assertIsInstance(model.lm_head, torch.nn.Linear)
+        self.assertNotIsInstance(model.lm_head, LinearBase)
+
+        ids = torch.tensor([[2, 3, 4], [5, 6, 7]])
+        torch.testing.assert_close(model(input_ids=ids).logits, reference(input_ids=ids).logits)

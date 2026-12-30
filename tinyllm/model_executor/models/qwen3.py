@@ -20,7 +20,13 @@ from tinyllm.ops.activation.silu_and_mul import silu_and_mul
 from tinyllm.ops.cuda_kernels import load_cuda_kernels
 from tinyllm.ops.normalization.rms_norm import fused_add_rms_norm, rms_norm
 from tinyllm.ops.position_encoding.rotary import apply_rotary, rotary_cos_sin
+from tinyllm.model_executor.layers.linear import LinearBase
+from tinyllm.quantization.base_config import QuantizationConfig
 from tinyllm.model_executor.safetensors_checkpoint import SafetensorsCheckpoint
+
+
+def _join_prefix(prefix: str, name: str) -> str:
+    return f"{prefix}.{name}" if prefix else name
 
 
 class RMSNorm(nn.Module):
@@ -82,7 +88,14 @@ def prepare_qwen3_qkv(
 
 
 class Qwen3Attention(nn.Module):
-    def __init__(self, config: Any, layer_idx: int) -> None:
+    def __init__(
+        self,
+        config: Any,
+        layer_idx: int,
+        *,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
@@ -93,10 +106,20 @@ class Qwen3Attention(nn.Module):
         query_size = config.num_attention_heads * self.head_dim
         kv_size = config.num_key_value_heads * self.head_dim
         self.qkv_sizes = (query_size, kv_size, kv_size)
-        self.qkv_proj = nn.Linear(
-            config.hidden_size, sum(self.qkv_sizes), bias=config.attention_bias
+        self.qkv_proj = LinearBase(
+            config.hidden_size,
+            sum(self.qkv_sizes),
+            bias=config.attention_bias,
+            quant_config=quant_config,
+            prefix=_join_prefix(prefix, "qkv_proj"),
         )
-        self.o_proj = nn.Linear(query_size, config.hidden_size, bias=config.attention_bias)
+        self.o_proj = LinearBase(
+            query_size,
+            config.hidden_size,
+            bias=config.attention_bias,
+            quant_config=quant_config,
+            prefix=_join_prefix(prefix, "o_proj"),
+        )
         self.q_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
 
@@ -161,10 +184,28 @@ class Qwen3Attention(nn.Module):
 
 
 class Qwen3MLP(nn.Module):
-    def __init__(self, config: Any) -> None:
+    def __init__(
+        self,
+        config: Any,
+        *,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
         super().__init__()
-        self.gate_up_proj = nn.Linear(config.hidden_size, 2 * config.intermediate_size, bias=False)
-        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
+        self.gate_up_proj = LinearBase(
+            config.hidden_size,
+            2 * config.intermediate_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix=_join_prefix(prefix, "gate_up_proj"),
+        )
+        self.down_proj = LinearBase(
+            config.intermediate_size,
+            config.hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix=_join_prefix(prefix, "down_proj"),
+        )
         self.act_fn = ACT2FN[config.hidden_act]
         self._use_silu_and_mul = config.hidden_act == "silu"
 
@@ -177,10 +218,26 @@ class Qwen3MLP(nn.Module):
 
 
 class Qwen3DecoderLayer(nn.Module):
-    def __init__(self, config: Any, layer_idx: int) -> None:
+    def __init__(
+        self,
+        config: Any,
+        layer_idx: int,
+        *,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
         super().__init__()
-        self.self_attn = Qwen3Attention(config, layer_idx)
-        self.mlp = Qwen3MLP(config)
+        self.self_attn = Qwen3Attention(
+            config,
+            layer_idx,
+            quant_config=quant_config,
+            prefix=_join_prefix(prefix, "self_attn"),
+        )
+        self.mlp = Qwen3MLP(
+            config,
+            quant_config=quant_config,
+            prefix=_join_prefix(prefix, "mlp"),
+        )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
@@ -201,11 +258,23 @@ class Qwen3DecoderLayer(nn.Module):
 
 
 class Qwen3Model(nn.Module):
-    def __init__(self, config: Any, device: torch.device) -> None:
+    def __init__(
+        self,
+        config: Any,
+        device: torch.device,
+        *,
+        quant_config: QuantizationConfig | None = None,
+    ) -> None:
         super().__init__()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
         self.layers = nn.ModuleList(
-            Qwen3DecoderLayer(config, idx) for idx in range(config.num_hidden_layers)
+            Qwen3DecoderLayer(
+                config,
+                idx,
+                quant_config=quant_config,
+                prefix=f"model.layers.{idx}",
+            )
+            for idx in range(config.num_hidden_layers)
         )
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = rotary_embedding(config, device)
@@ -246,10 +315,16 @@ class Qwen3Output:
 
 
 class Qwen3ForCausalLM(nn.Module):
-    def __init__(self, config: Any, device: torch.device) -> None:
+    def __init__(
+        self,
+        config: Any,
+        device: torch.device,
+        *,
+        quant_config: QuantizationConfig | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
-        self.model = Qwen3Model(config, device)
+        self.model = Qwen3Model(config, device, quant_config=quant_config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     @property
@@ -397,6 +472,8 @@ def load_qwen3(
     device: torch.device,
     dtype: torch.dtype | str,
     attention_backend: str,
+    *,
+    quant_config: QuantizationConfig | None = None,
 ) -> Qwen3ForCausalLM:
     _check_attention_backend(attention_backend)
     if device.type == "cuda":
@@ -404,9 +481,17 @@ def load_qwen3(
     config._attn_implementation = attention_backend
     # Meta parameters preserve names and shapes without allocating a second copy of the weights.
     with torch.device("meta"):
-        model = Qwen3ForCausalLM(config, device)
+        model = Qwen3ForCausalLM(config, device, quant_config=quant_config)
     _load_checkpoint_weights(model, checkpoint, device, dtype)
+    _process_weights_after_loading(model)
     return model
+
+
+def _process_weights_after_loading(model: nn.Module) -> None:
+    """Invoke post-load weight processing on all LinearBase layers."""
+    for module in model.modules():
+        if isinstance(module, LinearBase):
+            module.quant_method.process_weights_after_loading(module)
 
 
 def _check_attention_backend(attention_backend: str) -> None:
