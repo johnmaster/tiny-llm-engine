@@ -13,7 +13,13 @@ except ImportError as exc:
 
 from tinyllm.model_executor.layers.linear import LinearBase
 from tinyllm.ops.cuda_kernels import load_cuda_kernels
-from tinyllm.ops.quantization.fp8 import FP8_SCALE_EPS, fp8_scaled_mm, per_token_quant_fp8
+from tinyllm.ops.quantization.fp8 import (
+    FP8_SCALE_EPS,
+    fp8_scaled_mm,
+    per_tensor_quant_fp8,
+    per_token_quant_fp8,
+    probe_fp8_scaled_mm_mode,
+)
 from tinyllm.quantization import Fp8Config
 
 
@@ -64,6 +70,13 @@ class Fp8QuantKernelTest(TestCase):
         self.assertEqual(empty_fp8.shape, (0, 32))
         self.assertEqual(empty_scale.shape, (0, 1))
 
+        t_fp8, t_scale = per_tensor_quant_fp8(x)
+        self.assertEqual(t_fp8.dtype, torch.float8_e4m3fn)
+        self.assertEqual(t_fp8.shape, (4, 32))
+        self.assertEqual(t_scale.dtype, torch.float32)
+        self.assertEqual(t_scale.shape, (1,))
+        self.assertFalse(torch.isnan(t_fp8.float()).any())
+
     @skipUnless(torch.cuda.is_available(), "requires a CUDA GPU")
     @torch.inference_mode()
     def test_cuda_dynamic_per_token_quant_fp8_matches_reference(self):
@@ -105,6 +118,7 @@ class Fp8QuantKernelTest(TestCase):
     def test_w8a8_fp8_linear_matches_reference_on_qwen3_shapes(self):
         load_cuda_kernels()
         torch.manual_seed(42)
+        scheme, use_fast_accum = probe_fp8_scaled_mm_mode(torch.device("cuda"), torch.bfloat16)
 
         qwen3_shapes = (
             (4096, 6144),
@@ -118,7 +132,10 @@ class Fp8QuantKernelTest(TestCase):
             layer = LinearBase(
                 in_features,
                 out_features,
-                quant_config=Fp8Config(weight_quant_scheme="per_channel"),
+                quant_config=Fp8Config(
+                    weight_quant_scheme=scheme,
+                    use_fast_accum=use_fast_accum,
+                ),
                 prefix="model.layers.0.proj",
             )
             layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
@@ -156,12 +173,18 @@ class Fp8QuantKernelTest(TestCase):
         weight = torch.randn(512, 256, device="cuda", dtype=torch.bfloat16) * 0.05
         bias = torch.randn(512, device="cuda", dtype=torch.bfloat16) * 0.01
 
-        for scheme in ("per_channel", "per_tensor"):
+        scheme, use_fast_accum = probe_fp8_scaled_mm_mode(torch.device("cuda"), torch.bfloat16)
+        schemes_to_test = ("per_channel", "per_tensor") if scheme == "per_channel" else ("per_tensor",)
+
+        for test_scheme in schemes_to_test:
             layer = LinearBase(
                 256,
                 512,
                 bias=True,
-                quant_config=Fp8Config(weight_quant_scheme=scheme),
+                quant_config=Fp8Config(
+                    weight_quant_scheme=test_scheme,
+                    use_fast_accum=use_fast_accum,
+                ),
                 prefix="model.layers.0.self_attn.o_proj",
             )
             layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
@@ -179,15 +202,23 @@ class Fp8QuantKernelTest(TestCase):
         layer = LinearBase(
             256,
             512,
-            quant_config=Fp8Config(weight_quant_scheme="per_channel"),
+            quant_config=Fp8Config(
+                weight_quant_scheme=scheme,
+                use_fast_accum=use_fast_accum,
+            ),
             prefix="model.layers.0.self_attn.o_proj",
         )
         layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
         layer.quant_method.process_weights_after_loading(layer)
 
         static_x = torch.randn(8, 256, device="cuda", dtype=torch.bfloat16)
-        # Warmup before capture to initialize cuBLASLt workspaces.
-        _ = fp8_scaled_mm(static_x, layer.weight, layer.weight_scale)
+        # Warmup before capture to initialize cuBLASLt/CUTLASS workspaces.
+        _ = fp8_scaled_mm(
+            static_x,
+            layer.weight,
+            layer.weight_scale,
+            use_fast_accum=use_fast_accum,
+        )
         torch.cuda.synchronize()
 
         graph = torch.cuda.CUDAGraph()

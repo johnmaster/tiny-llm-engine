@@ -170,6 +170,22 @@ class Fp8ConfigAndRegistryTest(TestCase):
                 gpu_memory_utilization=0.85,
             )
 
+        with self.assertRaisesRegex(ValueError, "FP8 quantization requires"):
+            _validate_backend_options(
+                fake_torch,
+                dtype="float32",
+                device="cpu",
+                attention_backend="sdpa",
+                quantization="fp8",
+                max_num_seqs=2,
+                max_model_len=16,
+                max_num_batched_tokens=16,
+                kv_block_size=4,
+                paged_prefill_block_m=16,
+                paged_prefill_block_n=64,
+                gpu_memory_utilization=0.85,
+            )
+
 
 @skipUnless(torch is not None, "LinearBase tests require PyTorch")
 class LinearBaseTest(TestCase):

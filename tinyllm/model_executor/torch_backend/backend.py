@@ -125,6 +125,8 @@ def _validate_backend_options(
     if quantization is not None and quantization not in SUPPORTED_QUANTIZATION_METHODS:
         choices = ", ".join(SUPPORTED_QUANTIZATION_METHODS)
         raise ValueError(f"quantization must be one of: {choices}")
+    if quantization == "fp8" and dtype == "float32":
+        raise ValueError("FP8 quantization requires auto, bfloat16, or float16 dtype (not float32)")
 
     if paged_prefill_block_m not in (16, 32) or paged_prefill_block_n not in (64, 128):
         raise ValueError(
@@ -535,6 +537,40 @@ class TorchCausalLMBackend:
                 raise RuntimeError(
                     f"W8A8 FP8 quantization requires CUDA compute capability >= 8.9 (SM89+); "
                     f"got SM{major}{minor}"
+                )
+            from tinyllm.ops.quantization.fp8 import probe_fp8_scaled_mm_mode
+            from tinyllm.quantization.fp8 import Fp8Config
+
+            if isinstance(quant_config, Fp8Config):
+                probe_dtype = (
+                    dtype
+                    if dtype != "auto"
+                    else getattr(config, "dtype", None)
+                    or getattr(config, "torch_dtype", None)
+                    or self.torch.bfloat16
+                )
+                if isinstance(probe_dtype, str):
+                    probe_dtype = getattr(self.torch, probe_dtype, self.torch.bfloat16)
+                scheme, use_fast_accum = probe_fp8_scaled_mm_mode(self.device, probe_dtype)
+                if scheme != quant_config.weight_quant_scheme:
+                    logger.warning(
+                        "Row-wise torch._scaled_mm is unavailable on SM%d%d with %s; "
+                        "falling back to %s W8A8 FP8 scaling",
+                        major,
+                        minor,
+                        probe_dtype,
+                        scheme,
+                    )
+                logger.info(
+                    "W8A8 FP8 scaled_mm mode: weight_quant_scheme=%s, use_fast_accum=%s",
+                    scheme,
+                    use_fast_accum,
+                )
+                quant_config = Fp8Config(
+                    is_checkpoint_fp8_serialized=quant_config.is_checkpoint_fp8_serialized,
+                    weight_quant_scheme=scheme,
+                    use_fast_accum=use_fast_accum,
+                    ignored_layers=quant_config.ignored_layers,
                 )
         model = load_qwen3(
             config,

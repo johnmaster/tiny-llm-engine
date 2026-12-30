@@ -17,6 +17,7 @@ class Fp8Config(QuantizationConfig):
 
     is_checkpoint_fp8_serialized: bool = False
     weight_quant_scheme: str = "per_channel"
+    use_fast_accum: bool = True
     ignored_layers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -118,4 +119,10 @@ class Fp8LinearMethod(QuantizeMethodBase):
             from tinyllm.ops.quantization.fp8 import fp8_scaled_mm
 
             self._fp8_scaled_mm = fp8_scaled_mm
-        return fp8_scaled_mm(x, layer.weight, layer.weight_scale, bias)
+        return fp8_scaled_mm(
+            x,
+            layer.weight,
+            layer.weight_scale,
+            bias,
+            use_fast_accum=self.quant_config.use_fast_accum,
+        )
