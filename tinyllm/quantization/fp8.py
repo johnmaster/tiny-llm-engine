@@ -15,7 +15,7 @@ FP8_SCALE_EPS = 1e-12
 class Fp8Config(QuantizationConfig):
     """Configuration for FP8 linear layer quantization."""
 
-    is_checkpoint_fp8_serialized: bool = False
+    is_fp8_checkpoint: bool = False
     weight_quant_scheme: str = "per_channel"
     use_fast_accum: bool = True
     ignored_layers: tuple[str, ...] = ()
@@ -60,7 +60,7 @@ class Fp8LinearMethod(QuantizeMethodBase):
         output_size: int,
         params_dtype: Any,
     ) -> None:
-        if self.quant_config.is_checkpoint_fp8_serialized:
+        if self.quant_config.is_fp8_checkpoint:
             raise NotImplementedError(
                 "Pre-quantized FP8 checkpoints are not supported yet; "
                 "use online --quantization fp8 with BF16/FP16 checkpoints"

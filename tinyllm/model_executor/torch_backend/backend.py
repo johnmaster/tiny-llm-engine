@@ -580,7 +580,7 @@ class TorchCausalLMBackend:
                     use_fast_accum,
                 )
                 quant_config = Fp8Config(
-                    is_checkpoint_fp8_serialized=quant_config.is_checkpoint_fp8_serialized,
+                    is_fp8_checkpoint=quant_config.is_fp8_checkpoint,
                     weight_quant_scheme=scheme,
                     use_fast_accum=use_fast_accum,
                     ignored_layers=quant_config.ignored_layers,

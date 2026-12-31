@@ -31,6 +31,6 @@ def resolve_quantization_config(
         )
 
     if quantization == "fp8":
-        return Fp8Config(is_checkpoint_fp8_serialized=False)
+        return Fp8Config(is_fp8_checkpoint=False)
 
     raise ValueError(f"Unsupported quantization method {quantization!r}")

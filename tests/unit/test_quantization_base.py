@@ -99,7 +99,7 @@ class Fp8ConfigAndRegistryTest(TestCase):
     def test_fp8_config_defaults_and_ignored_layers(self):
         config = Fp8Config(ignored_layers=("model.layers.0.mlp.down_proj",))
         self.assertEqual(config.get_name(), "fp8")
-        self.assertFalse(config.is_checkpoint_fp8_serialized)
+        self.assertFalse(config.is_fp8_checkpoint)
         self.assertEqual(config.weight_quant_scheme, "per_channel")
 
         method = config.get_quant_method(object(), "model.layers.0.self_attn.qkv_proj")
@@ -122,7 +122,7 @@ class Fp8ConfigAndRegistryTest(TestCase):
 
         resolved = resolve_quantization_config("fp8")
         self.assertIsInstance(resolved, Fp8Config)
-        self.assertFalse(resolved.is_checkpoint_fp8_serialized)
+        self.assertFalse(resolved.is_fp8_checkpoint)
 
         with self.assertRaisesRegex(ValueError, "Unsupported quantization method"):
             resolve_quantization_config("int4")
@@ -282,7 +282,7 @@ class LinearBaseTest(TestCase):
             )
             self.assertGreater(float(cosine), 0.995)
 
-    def test_fp8_serialized_checkpoint_mode_raises_not_implemented(self):
-        config = Fp8Config(is_checkpoint_fp8_serialized=True)
+    def test_fp8_checkpoint_mode_raises_not_implemented(self):
+        config = Fp8Config(is_fp8_checkpoint=True)
         with self.assertRaises(NotImplementedError):
             LinearBase(16, 16, quant_config=config, prefix="model.layers.0.self_attn.o_proj")
