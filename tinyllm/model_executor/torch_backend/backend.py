@@ -564,24 +564,13 @@ class TorchCausalLMBackend:
                 )
                 if isinstance(probe_dtype, str):
                     probe_dtype = getattr(self.torch, probe_dtype, self.torch.bfloat16)
-                scheme, use_fast_accum = probe_fp8_scaled_mm_mode(self.device, probe_dtype)
-                if scheme != quant_config.weight_quant_scheme:
-                    logger.warning(
-                        "Row-wise torch._scaled_mm is unavailable on SM%d%d with %s; "
-                        "falling back to %s W8A8 FP8 scaling",
-                        major,
-                        minor,
-                        probe_dtype,
-                        scheme,
-                    )
+                use_fast_accum = probe_fp8_scaled_mm_mode(self.device, probe_dtype)
                 logger.info(
-                    "W8A8 FP8 scaled_mm mode: weight_quant_scheme=%s, use_fast_accum=%s",
-                    scheme,
+                    "W8A8 FP8 scaled_mm mode: per-channel row-wise, use_fast_accum=%s",
                     use_fast_accum,
                 )
                 quant_config = Fp8Config(
                     is_fp8_checkpoint=quant_config.is_fp8_checkpoint,
-                    weight_quant_scheme=scheme,
                     use_fast_accum=use_fast_accum,
                     ignored_layers=quant_config.ignored_layers,
                 )

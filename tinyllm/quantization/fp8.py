@@ -7,26 +7,16 @@ from typing import Any
 
 from tinyllm.quantization.base_config import QuantizationConfig, QuantizeMethodBase
 
-FP8_WEIGHT_QUANT_SCHEMES = ("per_channel", "per_tensor")
 FP8_SCALE_EPS = 1e-12
 
 
 @dataclass(frozen=True)
 class Fp8Config(QuantizationConfig):
-    """Configuration for FP8 linear layer quantization."""
+    """Configuration for per-channel / per-token W8A8 FP8 linear layer quantization."""
 
     is_fp8_checkpoint: bool = False
-    weight_quant_scheme: str = "per_channel"
     use_fast_accum: bool = True
     ignored_layers: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        if self.weight_quant_scheme not in FP8_WEIGHT_QUANT_SCHEMES:
-            choices = ", ".join(FP8_WEIGHT_QUANT_SCHEMES)
-            raise ValueError(
-                f"weight_quant_scheme must be one of: {choices}; "
-                f"got {self.weight_quant_scheme!r}"
-            )
 
     def get_name(self) -> str:
         return "fp8"
@@ -51,7 +41,7 @@ class Fp8LinearMethod(QuantizeMethodBase):
 
     @property
     def supports_prequant_fp8_input(self) -> bool:
-        return self.quant_config.weight_quant_scheme == "per_channel"
+        return True
 
     def create_weights(
         self,
@@ -88,15 +78,10 @@ class Fp8LinearMethod(QuantizeMethodBase):
         fp8_max = float(torch.finfo(fp8_dtype).max)
         weight_fp32 = layer.weight.data.to(torch.float32)
 
-        if self.quant_config.weight_quant_scheme == "per_channel":
-            # Weight layout is [out_features, in_features]; quantize each output channel (row).
-            amax = weight_fp32.abs().amax(dim=1, keepdim=True).clamp(min=FP8_SCALE_EPS)
-            weight_scale = amax / fp8_max
-            stored_scale = weight_scale.t().contiguous()
-        else:
-            amax = weight_fp32.abs().amax().clamp(min=FP8_SCALE_EPS)
-            weight_scale = amax / fp8_max
-            stored_scale = weight_scale.reshape(1).contiguous()
+        # Weight layout is [out_features, in_features]; quantize each output channel (row).
+        amax = weight_fp32.abs().amax(dim=1, keepdim=True).clamp(min=FP8_SCALE_EPS)
+        weight_scale = amax / fp8_max
+        stored_scale = weight_scale.t().contiguous()
 
         weight_fp8 = (weight_fp32 / weight_scale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
         del weight_fp32

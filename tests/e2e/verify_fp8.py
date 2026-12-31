@@ -73,8 +73,8 @@ def _model_parameter_bytes(model: nn.Module) -> int:
     return total
 
 
-def _verify_fp8_model_layout(model: Any, expected_scheme: str) -> None:
-    """Assert transformer projections are FP8 while embeddings, norms, and lm_head stay dense."""
+def _verify_fp8_model_layout(model: Any) -> None:
+    """Assert transformer projections are per-channel FP8 while embeddings/norms/lm_head stay dense."""
     if model.model.embed_tokens.weight.dtype not in (torch.bfloat16, torch.float16):
         raise AssertionError(
             f"embed_tokens should remain BF16/FP16; got {model.model.embed_tokens.weight.dtype}"
@@ -95,9 +95,7 @@ def _verify_fp8_model_layout(model: Any, expected_scheme: str) -> None:
                 raise AssertionError(
                     f"layer {idx} {proj_name} weight expected float8_e4m3fn, got {proj.weight.dtype}"
                 )
-            expected_scale_shape = (
-                (1, proj.out_features) if expected_scheme == "per_channel" else (1,)
-            )
+            expected_scale_shape = (1, proj.out_features)
             if tuple(proj.weight_scale.shape) != expected_scale_shape:
                 raise AssertionError(
                     f"layer {idx} {proj_name} weight_scale expected {expected_scale_shape}, "
@@ -120,7 +118,7 @@ def _time_cuda_op(fn, *, warmup: int = 10, iters: int = 50) -> float:
 
 
 @torch.inference_mode()
-def run_microbenchmark(scheme: str, use_fast_accum: bool, dtype: torch.dtype) -> None:
+def run_microbenchmark(use_fast_accum: bool, dtype: torch.dtype) -> None:
     print("\n=== Phase 1: Single-Op Microbenchmark (Qwen3-8B Projection Shapes) ===")
     print(
         f"{'Shape (K->N)':<16} {'M':>5} {'BF16 (ms)':>11} {'FP8 (ms)':>11} "
@@ -140,10 +138,7 @@ def run_microbenchmark(scheme: str, use_fast_accum: bool, dtype: torch.dtype) ->
         fp8_layer = LinearBase(
             in_features,
             out_features,
-            quant_config=Fp8Config(
-                weight_quant_scheme=scheme,
-                use_fast_accum=use_fast_accum,
-            ),
+            quant_config=Fp8Config(use_fast_accum=use_fast_accum),
             prefix="bench.proj",
         )
         fp8_layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
@@ -256,7 +251,6 @@ def run_engine_profile(
     max_num_batched_tokens: int,
     max_tokens: int,
     gpu_memory_utilization: float,
-    expected_fp8_scheme: str | None,
     timeout: float,
 ) -> RunMetrics:
     _reset_cuda_memory()
@@ -287,8 +281,8 @@ def run_engine_profile(
         ),
     )
     try:
-        if quantization == "fp8" and expected_fp8_scheme is not None:
-            _verify_fp8_model_layout(backend.model, expected_fp8_scheme)
+        if quantization == "fp8":
+            _verify_fp8_model_layout(backend.model)
         if kv_cache_dtype == "fp8" and backend.kv_cache.dtype != torch.float8_e4m3fn:
             raise AssertionError(
                 f"Expected float8_e4m3fn KV cache, got {backend.kv_cache.dtype}"
@@ -406,7 +400,7 @@ def main() -> int:
     major, minor = torch.cuda.get_device_capability(device)
     total_vram_gib = torch.cuda.get_device_properties(device).total_memory / GIB
     torch_dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
-    scheme, use_fast_accum = probe_fp8_scaled_mm_mode(device, torch_dtype)
+    use_fast_accum = probe_fp8_scaled_mm_mode(device, torch_dtype)
 
     print("=== Environment & Hardware ===")
     print(f"  GPU: {torch.cuda.get_device_name(device)} (SM{major}{minor}, {total_vram_gib:.1f} GiB)")
@@ -416,10 +410,10 @@ def main() -> int:
         f"fp8_quant={has_fp8_quant_op}, fused_norm_quant={has_fused_norm_quant_op}, "
         f"fp8_kv_cache={has_fp8_kv_op}"
     )
-    print(f"  Probed W8A8 FP8 mode: scheme={scheme}, use_fast_accum={use_fast_accum}")
+    print(f"  Probed W8A8 FP8 mode: per-channel row-wise, use_fast_accum={use_fast_accum}")
 
     if not args.skip_microbench:
-        run_microbenchmark(scheme, use_fast_accum, torch_dtype)
+        run_microbenchmark(use_fast_accum, torch_dtype)
 
     common = dict(
         model_path=args.model,
@@ -438,7 +432,6 @@ def main() -> int:
         quantization=None,
         kv_cache_dtype="auto",
         enable_cuda_graph=False,
-        expected_fp8_scheme=None,
         **common,
     )
     bf16_graph = run_engine_profile(
@@ -446,7 +439,6 @@ def main() -> int:
         quantization=None,
         kv_cache_dtype="auto",
         enable_cuda_graph=True,
-        expected_fp8_scheme=None,
         **common,
     )
     fp8_eager = run_engine_profile(
@@ -454,7 +446,6 @@ def main() -> int:
         quantization="fp8",
         kv_cache_dtype="auto",
         enable_cuda_graph=False,
-        expected_fp8_scheme=scheme,
         **common,
     )
     fp8_graph = run_engine_profile(
@@ -462,7 +453,6 @@ def main() -> int:
         quantization="fp8",
         kv_cache_dtype="auto",
         enable_cuda_graph=True,
-        expected_fp8_scheme=scheme,
         **common,
     )
     fp8_kv_graph = run_engine_profile(
@@ -470,7 +460,6 @@ def main() -> int:
         quantization="fp8",
         kv_cache_dtype="fp8",
         enable_cuda_graph=True,
-        expected_fp8_scheme=scheme,
         **common,
     )
 

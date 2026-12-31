@@ -22,7 +22,6 @@ from tinyllm.ops.quantization.fp8 import (
     FP8_SCALE_EPS,
     fp8_scaled_mm,
     fused_add_rms_norm_quant_fp8,
-    per_tensor_quant_fp8,
     per_token_quant_fp8,
     probe_fp8_scaled_mm_mode,
     rms_norm_quant_fp8,
@@ -77,13 +76,6 @@ class Fp8QuantKernelTest(TestCase):
         self.assertEqual(empty_fp8.shape, (0, 32))
         self.assertEqual(empty_scale.shape, (0, 1))
 
-        t_fp8, t_scale = per_tensor_quant_fp8(x)
-        self.assertEqual(t_fp8.dtype, torch.float8_e4m3fn)
-        self.assertEqual(t_fp8.shape, (4, 32))
-        self.assertEqual(t_scale.dtype, torch.float32)
-        self.assertEqual(t_scale.shape, (1,))
-        self.assertFalse(torch.isnan(t_fp8.float()).any())
-
     @skipUnless(torch.cuda.is_available(), "requires a CUDA GPU")
     @torch.inference_mode()
     def test_cuda_dynamic_per_token_quant_fp8_matches_reference(self):
@@ -125,7 +117,7 @@ class Fp8QuantKernelTest(TestCase):
     def test_w8a8_fp8_linear_matches_reference_on_qwen3_shapes(self):
         load_cuda_kernels()
         torch.manual_seed(42)
-        scheme, use_fast_accum = probe_fp8_scaled_mm_mode(torch.device("cuda"), torch.bfloat16)
+        use_fast_accum = probe_fp8_scaled_mm_mode(torch.device("cuda"), torch.bfloat16)
 
         qwen3_shapes = (
             (4096, 6144),
@@ -139,10 +131,7 @@ class Fp8QuantKernelTest(TestCase):
             layer = LinearBase(
                 in_features,
                 out_features,
-                quant_config=Fp8Config(
-                    weight_quant_scheme=scheme,
-                    use_fast_accum=use_fast_accum,
-                ),
+                quant_config=Fp8Config(use_fast_accum=use_fast_accum),
                 prefix="model.layers.0.proj",
             )
             layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
@@ -173,46 +162,37 @@ class Fp8QuantKernelTest(TestCase):
 
     @skipUnless(_has_fp8_tensor_cores(), "W8A8 FP8 GEMM requires an SM89+ CUDA GPU")
     @torch.inference_mode()
-    def test_w8a8_fp8_linear_supports_3d_inputs_bias_per_tensor_and_cuda_graph(self):
+    def test_w8a8_fp8_linear_supports_3d_inputs_bias_and_cuda_graph(self):
         load_cuda_kernels()
         torch.manual_seed(123)
 
         weight = torch.randn(512, 256, device="cuda", dtype=torch.bfloat16) * 0.05
         bias = torch.randn(512, device="cuda", dtype=torch.bfloat16) * 0.01
+        use_fast_accum = probe_fp8_scaled_mm_mode(torch.device("cuda"), torch.bfloat16)
 
-        scheme, use_fast_accum = probe_fp8_scaled_mm_mode(torch.device("cuda"), torch.bfloat16)
-        schemes_to_test = ("per_channel", "per_tensor") if scheme == "per_channel" else ("per_tensor",)
+        layer = LinearBase(
+            256,
+            512,
+            bias=True,
+            quant_config=Fp8Config(use_fast_accum=use_fast_accum),
+            prefix="model.layers.0.self_attn.o_proj",
+        )
+        layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
+        layer.bias = nn.Parameter(bias.clone(), requires_grad=False)
+        layer.quant_method.process_weights_after_loading(layer)
 
-        for test_scheme in schemes_to_test:
-            layer = LinearBase(
-                256,
-                512,
-                bias=True,
-                quant_config=Fp8Config(
-                    weight_quant_scheme=test_scheme,
-                    use_fast_accum=use_fast_accum,
-                ),
-                prefix="model.layers.0.self_attn.o_proj",
-            )
-            layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
-            layer.bias = nn.Parameter(bias.clone(), requires_grad=False)
-            layer.quant_method.process_weights_after_loading(layer)
-
-            x_3d = torch.randn(2, 8, 256, device="cuda", dtype=torch.bfloat16)
-            actual = layer(x_3d)
-            expected = F.linear(x_3d, weight, bias)
-            self.assertEqual(actual.shape, (2, 8, 512))
-            cos = F.cosine_similarity(actual.float().flatten(), expected.float().flatten(), dim=0)
-            self.assertGreater(float(cos), 0.99)
+        x_3d = torch.randn(2, 8, 256, device="cuda", dtype=torch.bfloat16)
+        actual = layer(x_3d)
+        expected = F.linear(x_3d, weight, bias)
+        self.assertEqual(actual.shape, (2, 8, 512))
+        cos = F.cosine_similarity(actual.float().flatten(), expected.float().flatten(), dim=0)
+        self.assertGreater(float(cos), 0.99)
 
         # Verify CUDA Graph capture and replay produce identical output to eager.
         layer = LinearBase(
             256,
             512,
-            quant_config=Fp8Config(
-                weight_quant_scheme=scheme,
-                use_fast_accum=use_fast_accum,
-            ),
+            quant_config=Fp8Config(use_fast_accum=use_fast_accum),
             prefix="model.layers.0.self_attn.o_proj",
         )
         layer.weight = nn.Parameter(weight.clone(), requires_grad=False)

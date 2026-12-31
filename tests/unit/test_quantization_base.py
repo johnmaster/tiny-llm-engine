@@ -100,22 +100,13 @@ class Fp8ConfigAndRegistryTest(TestCase):
         config = Fp8Config(ignored_layers=("model.layers.0.mlp.down_proj",))
         self.assertEqual(config.get_name(), "fp8")
         self.assertFalse(config.is_fp8_checkpoint)
-        self.assertEqual(config.weight_quant_scheme, "per_channel")
+        self.assertTrue(config.use_fast_accum)
 
         method = config.get_quant_method(object(), "model.layers.0.self_attn.qkv_proj")
         self.assertIsInstance(method, Fp8LinearMethod)
         self.assertIs(method.quant_config, config)
         self.assertTrue(method.supports_prequant_fp8_input)
         self.assertIsNone(config.get_quant_method(object(), "model.layers.0.mlp.down_proj"))
-
-        per_tensor_method = Fp8Config(weight_quant_scheme="per_tensor").get_quant_method(
-            object(), "model.layers.0.self_attn.qkv_proj"
-        )
-        self.assertFalse(per_tensor_method.supports_prequant_fp8_input)
-
-    def test_fp8_config_rejects_unknown_weight_quant_scheme(self):
-        with self.assertRaisesRegex(ValueError, "weight_quant_scheme"):
-            Fp8Config(weight_quant_scheme="block_128")
 
     def test_resolve_quantization_config(self):
         self.assertIsNone(resolve_quantization_config(None))
@@ -253,34 +244,33 @@ class LinearBaseTest(TestCase):
         self.assertEqual(config.seen_prefixes, ["use.me", "skip.me"])
         self.assertEqual(method.created, [(4, 6, None)])
 
-    def test_fp8_linear_method_online_weight_quantization_per_channel_and_per_tensor(self):
+    def test_fp8_linear_method_online_weight_quantization_per_channel(self):
         torch.manual_seed(7)
         source_weight = torch.randn(16, 32, dtype=torch.bfloat16)
         # Include an all-zero channel to verify scale clamping avoids NaN.
         source_weight[3].zero_()
 
-        for scheme, expected_scale_shape in (("per_channel", (1, 16)), ("per_tensor", (1,))):
-            config = Fp8Config(weight_quant_scheme=scheme)
-            layer = LinearBase(32, 16, quant_config=config, prefix="model.layers.0.self_attn.o_proj")
-            self.assertIsInstance(layer.quant_method, Fp8LinearMethod)
+        config = Fp8Config()
+        layer = LinearBase(32, 16, quant_config=config, prefix="model.layers.0.self_attn.o_proj")
+        self.assertIsInstance(layer.quant_method, Fp8LinearMethod)
 
-            layer.weight = nn.Parameter(source_weight.clone(), requires_grad=False)
-            layer.quant_method.process_weights_after_loading(layer)
+        layer.weight = nn.Parameter(source_weight.clone(), requires_grad=False)
+        layer.quant_method.process_weights_after_loading(layer)
 
-            self.assertEqual(layer.weight.dtype, torch.float8_e4m3fn)
-            self.assertEqual(tuple(layer.weight.shape), (32, 16))
-            self.assertEqual(layer.weight.stride(), (1, 32))
-            self.assertTrue(layer.weight.t().is_contiguous())
+        self.assertEqual(layer.weight.dtype, torch.float8_e4m3fn)
+        self.assertEqual(tuple(layer.weight.shape), (32, 16))
+        self.assertEqual(layer.weight.stride(), (1, 32))
+        self.assertTrue(layer.weight.t().is_contiguous())
 
-            self.assertEqual(layer.weight_scale.dtype, torch.float32)
-            self.assertEqual(tuple(layer.weight_scale.shape), expected_scale_shape)
-            self.assertFalse(torch.isnan(layer.weight.float()).any())
+        self.assertEqual(layer.weight_scale.dtype, torch.float32)
+        self.assertEqual(tuple(layer.weight_scale.shape), (1, 16))
+        self.assertFalse(torch.isnan(layer.weight.float()).any())
 
-            reconstructed = (layer.weight.float() * layer.weight_scale).t()
-            cosine = torch.nn.functional.cosine_similarity(
-                reconstructed.flatten(), source_weight.float().flatten(), dim=0
-            )
-            self.assertGreater(float(cosine), 0.995)
+        reconstructed = (layer.weight.float() * layer.weight_scale).t()
+        cosine = torch.nn.functional.cosine_similarity(
+            reconstructed.flatten(), source_weight.float().flatten(), dim=0
+        )
+        self.assertGreater(float(cosine), 0.995)
 
     def test_fp8_checkpoint_mode_raises_not_implemented(self):
         config = Fp8Config(is_fp8_checkpoint=True)
