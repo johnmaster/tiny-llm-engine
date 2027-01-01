@@ -117,9 +117,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--attention-backend",
-        choices=("sdpa", "flash_attention_2", "flash_attention_3", "flash_attention_4"),
+        choices=("sdpa", "flash_attention_2", "flash_attention_3"),
         default="sdpa",
-        help="Dense attention implementation (RTX 5090: try flash_attention_4)",
+        help="Dense attention implementation used for profiling/fallback",
     )
     return parser
 

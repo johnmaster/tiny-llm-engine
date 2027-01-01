@@ -117,7 +117,7 @@ def _validate_backend_options(
     if dtype not in dtype_map:
         raise ValueError("dtype must be auto, float16, bfloat16, or float32")
 
-    supported_attention = {"sdpa", "flash_attention_2", "flash_attention_3", "flash_attention_4"}
+    supported_attention = {"sdpa", "flash_attention_2", "flash_attention_3"}
     if attention_backend not in supported_attention:
         choices = ", ".join(sorted(supported_attention))
         raise ValueError(f"attention_backend must be one of: {choices}")

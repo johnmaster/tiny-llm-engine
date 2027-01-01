@@ -1,6 +1,5 @@
 """CPU regression tests for the Qwen3 checkpoint and dense inference paths."""
 import json
-import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -459,72 +458,6 @@ class Qwen3CheckpointTest(TestCase):
         save_file(tensors, self.path / "model.safetensors")
         with self.assertRaisesRegex(ValueError, "Missing Qwen3 checkpoint weights"):
             self.load_backend()
-
-    @torch.inference_mode()
-    def test_flash_attention_4_uses_cute_without_transformers_registration(self):
-        reference = self.reference_model()
-        reference.save_pretrained(self.path)
-        checkpoint = SafetensorsCheckpoint.find(str(self.path), None)
-        calls = []
-
-        def dense(q, k, v, *, softmax_scale, causal):
-            self.assertTrue(causal)
-            groups = q.size(2) // k.size(2)
-            query_positions = torch.arange(k.size(1) - q.size(1), k.size(1))
-            allowed = torch.arange(k.size(1)) <= query_positions[:, None]
-            result = torch.nn.functional.scaled_dot_product_attention(
-                q.transpose(1, 2), k.repeat_interleave(groups, dim=2).transpose(1, 2),
-                v.repeat_interleave(groups, dim=2).transpose(1, 2),
-                attn_mask=allowed, scale=softmax_scale,
-            )
-            return result.transpose(1, 2), None
-
-        def flash_dense(q, k, v, **kwargs):
-            calls.append("dense")
-            return dense(q, k, v, **kwargs)
-
-        def flash_varlen(q, k, v, *, cu_seqlens_q, cu_seqlens_k,
-                         max_seqlen_q, max_seqlen_k, **kwargs):
-            calls.append("varlen")
-            self.assertEqual(cu_seqlens_q.dtype, torch.int32)
-            self.assertEqual(cu_seqlens_k.dtype, torch.int32)
-            outputs = []
-            for qs, qe, ks, ke in zip(cu_seqlens_q[:-1], cu_seqlens_q[1:],
-                                      cu_seqlens_k[:-1], cu_seqlens_k[1:]):
-                self.assertLessEqual(qe - qs, max_seqlen_q)
-                self.assertLessEqual(ke - ks, max_seqlen_k)
-                output, _ = dense(q[None, qs:qe], k[None, ks:ke], v[None, ks:ke], **kwargs)
-                outputs.append(output.squeeze(0))
-            return torch.cat(outputs), None
-
-        cute = SimpleNamespace(flash_attn_func=flash_dense, flash_attn_varlen_func=flash_varlen)
-        config = Qwen3Config.from_pretrained(self.path)
-        with patch.dict(sys.modules, {"flash_attn.cute": cute}):
-            # The native path must work even when the HF registry only provides SDPA.
-            with patch("tinyllm.model_executor.models.qwen3.ALL_ATTENTION_FUNCTIONS", {"sdpa": None}):
-                model = load_qwen3(config, checkpoint, torch.device("cpu"), torch.float32,
-                                   "flash_attention_4").eval()
-                ids = torch.tensor([[2, 3, 4], [5, 6, 7]])
-                torch.testing.assert_close(model(input_ids=ids).logits, reference(input_ids=ids).logits)
-
-                mask = torch.tensor([[1, 1, 1], [1, 1, 0]])
-                positions = (mask.cumsum(dim=1) - 1).clamp_min(0)
-                inputs = dict(input_ids=ids, attention_mask=mask, position_ids=positions)
-                actual = model(**inputs)
-                expected = reference(**inputs)
-                torch.testing.assert_close(actual.logits[mask.bool()], expected.logits[mask.bool()])
-
-                inputs = dict(
-                    input_ids=torch.tensor([[8, 9], [10, 0]]),
-                    attention_mask=torch.tensor([[1, 1, 1, 1, 1], [1, 1, 0, 1, 0]]),
-                    position_ids=torch.tensor([[3, 4], [2, 0]]),
-                )
-                actual_next = model(**inputs, past_key_values=actual.past_key_values)
-                expected_next = reference(**inputs, past_key_values=expected.past_key_values)
-                valid = inputs["attention_mask"][:, -2:].bool()
-                torch.testing.assert_close(actual_next.logits[valid], expected_next.logits[valid])
-
-        self.assertEqual(calls, ["dense"] * 2 + ["varlen"] * 4)
 
     @torch.inference_mode()
     def test_linear_base_quant_config_prefixes_and_post_load_hooks(self):

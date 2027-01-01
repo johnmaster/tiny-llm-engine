@@ -1,1 +1,1 @@
-"""Dense FlashAttention and paged Triton attention for model execution."""
+"""Paged Triton attention for model execution."""

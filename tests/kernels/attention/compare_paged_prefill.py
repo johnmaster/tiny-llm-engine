@@ -1,4 +1,4 @@
-"""Compare HF/FA4 dense prefill with direct block-table Triton prefill."""
+"""Compare HF dense prefill with direct block-table Triton prefill."""
 from __future__ import annotations
 
 import argparse
@@ -21,14 +21,13 @@ def prompt_at_length(seed: list[int], length: int) -> list[int]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Compare full FA4 prefill with Triton paged, chunked prefill"
+        description="Compare full dense prefill with Triton paged, chunked prefill"
     )
     parser.add_argument("--model", required=True)
     parser.add_argument("--dtype", choices=("auto", "float16", "bfloat16", "float32"),
                         default="bfloat16")
-    parser.add_argument("--attention-backend", default="flash_attention_4",
-                        choices=("sdpa", "flash_attention_2", "flash_attention_3",
-                                 "flash_attention_4"))
+    parser.add_argument("--attention-backend", default="sdpa",
+                        choices=("sdpa", "flash_attention_2", "flash_attention_3"))
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--block-size", type=int, default=16)

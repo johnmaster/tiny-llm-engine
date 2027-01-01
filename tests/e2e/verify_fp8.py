@@ -364,7 +364,7 @@ def main() -> int:
     parser.add_argument("--dtype", choices=("bfloat16", "float16"), default="bfloat16")
     parser.add_argument(
         "--attention-backend",
-        choices=("sdpa", "flash_attention_2", "flash_attention_3", "flash_attention_4"),
+        choices=("sdpa", "flash_attention_2", "flash_attention_3"),
         default="sdpa",
     )
     parser.add_argument("--max-num-seqs", type=int, default=8)

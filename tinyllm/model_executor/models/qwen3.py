@@ -11,11 +11,6 @@ from transformers import DynamicCache
 from transformers.activations import ACT2FN
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from tinyllm.attention.flash_attention4 import (
-    FlashAttention4Layout,
-    flash_attention4,
-    load_flash_attention4,
-)
 from tinyllm.ops.activation.silu_and_mul import silu_and_mul
 from tinyllm.ops.cuda_kernels import load_cuda_kernels
 from tinyllm.ops.normalization.rms_norm import fused_add_rms_norm, rms_norm
@@ -165,7 +160,6 @@ class Qwen3Attention(nn.Module):
         attention_mask: torch.Tensor | None,
         past_key_values: DynamicCache | None,
         is_causal: bool,
-        flash_attention4_layout: FlashAttention4Layout | None = None,
     ) -> tuple[torch.Tensor, None]:
         if hidden_states.ndim == 2:
             raise RuntimeError("packed Qwen3 input requires paged attention")
@@ -175,11 +169,7 @@ class Qwen3Attention(nn.Module):
             key, value = past_key_values.update(key, value, self.layer_idx)
 
         implementation = self.config._attn_implementation
-        if implementation == "flash_attention_4":
-            output = flash_attention4(
-                query, key, value, flash_attention4_layout, scale=self.scaling
-            )
-        elif implementation == "eager":
+        if implementation == "eager":
             key = key.repeat_interleave(self.num_key_value_groups, dim=1)
             value = value.repeat_interleave(self.num_key_value_groups, dim=1)
             scores = (query @ key.transpose(-1, -2)) * self.scaling
@@ -436,7 +426,7 @@ class Qwen3ForCausalLM(nn.Module):
                 device=input_ids.device,
             ).unsqueeze(0)
 
-        attention_mask, is_causal, flash_layout = self._prepare_dense_attention(
+        attention_mask, is_causal = self._prepare_dense_attention(
             attention_mask,
             past_length,
             query_length,
@@ -448,7 +438,6 @@ class Qwen3ForCausalLM(nn.Module):
             attention_mask=attention_mask,
             past_key_values=cache,
             is_causal=is_causal,
-            flash_attention4_layout=flash_layout,
         )
 
         logits = self.lm_head(hidden_states)
@@ -461,17 +450,13 @@ class Qwen3ForCausalLM(nn.Module):
         past_length: int,
         query_length: int,
         device: torch.device,
-    ) -> tuple[torch.Tensor | None, bool, FlashAttention4Layout | None]:
-        """Choose the mask and layout expected by the configured dense attention backend."""
+    ) -> tuple[torch.Tensor | None, bool]:
+        """Choose the mask expected by the configured dense attention backend."""
         implementation = self.config._attn_implementation
         is_flash = implementation.startswith("flash_attention")
         is_causal = is_flash or (implementation == "sdpa" and past_length == 0 and query_length > 1)
         if attention_mask is not None and attention_mask.all().item():
             attention_mask = None
-
-        flash_layout = None
-        if implementation == "flash_attention_4" and attention_mask is not None:
-            flash_layout = FlashAttention4Layout.from_mask(attention_mask, query_length)
 
         if not is_flash and (
             attention_mask is not None
@@ -486,7 +471,7 @@ class Qwen3ForCausalLM(nn.Module):
             attention_mask = allowed
             is_causal = False
 
-        return attention_mask, is_causal, flash_layout
+        return attention_mask, is_causal
 
 
 def packed_checkpoint_slices(model: Qwen3ForCausalLM) -> dict[str, tuple[str, slice]]:
@@ -554,11 +539,9 @@ def _process_weights_after_loading(model: nn.Module) -> None:
 
 
 def _check_attention_backend(attention_backend: str) -> None:
-    if attention_backend == "flash_attention_4":
-        load_flash_attention4()
-    elif attention_backend not in ALL_ATTENTION_FUNCTIONS:
+    if attention_backend not in ALL_ATTENTION_FUNCTIONS:
         raise ValueError(f"This Transformers version does not provide {attention_backend}")
-    elif attention_backend.startswith("flash_attention"):
+    if attention_backend.startswith("flash_attention"):
         from transformers import utils
 
         version = attention_backend.rsplit("_", 1)[1]

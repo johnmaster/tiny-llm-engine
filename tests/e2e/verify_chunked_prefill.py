@@ -43,9 +43,8 @@ def main() -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--dtype", choices=("auto", "float16", "bfloat16", "float32"),
                         default="bfloat16")
-    parser.add_argument("--attention-backend", default="flash_attention_4",
-                        choices=("sdpa", "flash_attention_2", "flash_attention_3",
-                                 "flash_attention_4"))
+    parser.add_argument("--attention-backend", default="sdpa",
+                        choices=("sdpa", "flash_attention_2", "flash_attention_3"))
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-tokens", type=int, default=8)
